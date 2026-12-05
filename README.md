@@ -79,8 +79,8 @@ export CRONOMETER_MCP_TOOLS="search_foods,get_food_details,add_food_entry,get_fo
 
 All other tools are removed at startup, so they appear neither in `tools/list`
 nor as callable tools. An unknown name in the list stops the server with an
-error that names it, so a typo can't silently change what is exposed. Leave the
-variable unset (or empty) for the full tool set.
+error that names it. A value with commas but no tool names also stops the
+server. Leave the variable unset or blank for the full tool set.
 
 ### 3. Configure your MCP client
 

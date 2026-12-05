@@ -1699,12 +1699,15 @@ TOOLS_ENV = "CRONOMETER_MCP_TOOLS"
 def _apply_tool_allowlist(server: MCPServer, raw: str | None) -> None:
     """Unregister every tool not named in the comma-separated `raw` list.
 
-    Unset or empty keeps all tools. Unknown names raise ValueError before any
-    tool is removed, so a typo can't silently narrow the server.
+    Unset or blank keeps all tools. A nonblank list must name at least one
+    tool, and all names are validated before any tool is removed.
     """
-    allowed = {name.strip() for name in (raw or "").split(",") if name.strip()}
-    if not allowed:
+    if raw is None or not raw.strip():
         return
+
+    allowed = {name.strip() for name in raw.split(",") if name.strip()}
+    if not allowed:
+        raise ValueError(f"{TOOLS_ENV} contains no tool names")
 
     registered = {tool.name for tool in asyncio.run(server.list_tools())}
     unknown = allowed - registered

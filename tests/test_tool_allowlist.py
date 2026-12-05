@@ -42,7 +42,7 @@ def _tool_names(srv: MCPServer) -> set[str]:
     return {tool.name for tool in asyncio.run(srv.list_tools())}
 
 
-@pytest.mark.parametrize("raw", [None, "", " ", ",", " , "])
+@pytest.mark.parametrize("raw", [None, "", " "])
 def test_unset_or_empty_keeps_all_tools(raw):
     srv = _make_server()
 
@@ -82,17 +82,26 @@ def test_unknown_names_raise_and_remove_nothing():
     assert _tool_names(srv) == {"get_food_log", "add_food_entry", "delete_recipe"}
 
 
-def test_main_exits_on_unknown_tool(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("raw", "error"),
+    [
+        ("get_food_log,typo_tool", "typo_tool"),
+        (",", "contains no tool names"),
+        (" , , ", "contains no tool names"),
+    ],
+)
+def test_main_exits_on_invalid_allowlist(monkeypatch, caplog, raw, error):
     srv = _make_server()
     monkeypatch.setattr(server, "mcp", srv)
-    monkeypatch.setenv("CRONOMETER_MCP_TOOLS", "get_food_log,typo_tool")
+    monkeypatch.setenv("CRONOMETER_MCP_TOOLS", raw)
     monkeypatch.setattr(srv, "run", lambda **_: pytest.fail("server must not start"))
 
     with pytest.raises(SystemExit) as exc_info:
         server.main()
 
     assert exc_info.value.code == 1
-    assert "typo_tool" in caplog.text
+    assert "CRONOMETER_MCP_TOOLS" in caplog.text
+    assert error in caplog.text
 
 
 def test_main_applies_allowlist_before_serving(monkeypatch):
