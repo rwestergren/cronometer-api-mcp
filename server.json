@@ -39,6 +39,12 @@
           "description": "Optional IANA timezone override, for example America/Los_Angeles",
           "isRequired": false,
           "isSecret": false
+        },
+        {
+          "name": "CRONOMETER_MCP_TOOLS",
+          "description": "Comma-separated tool names to expose. Leave blank to expose all tools.",
+          "isRequired": false,
+          "isSecret": false
         }
       ]
     }

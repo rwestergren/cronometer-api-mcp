@@ -1,8 +1,11 @@
 """MCP server for Cronometer nutrition data via the mobile REST API."""
 
+import asyncio
 import json
 import logging
+import os
 import re
+import sys
 import threading
 from datetime import date, time, timedelta
 from importlib.metadata import PackageNotFoundError
@@ -1687,6 +1690,38 @@ def date_module_today() -> date:
 
 
 # ------------------------------------------------------------------
+# Tool allow-list
+# ------------------------------------------------------------------
+
+TOOLS_ENV = "CRONOMETER_MCP_TOOLS"
+
+
+def _apply_tool_allowlist(server: MCPServer, raw: str | None) -> None:
+    """Unregister every tool not named in the comma-separated `raw` list.
+
+    Unset or blank keeps all tools. A nonblank list must name at least one
+    tool, and all names are validated before any tool is removed.
+    """
+    if raw is None or not raw.strip():
+        return
+
+    allowed = {name.strip() for name in raw.split(",") if name.strip()}
+    if not allowed:
+        raise ValueError(f"{TOOLS_ENV} contains no tool names")
+
+    registered = {tool.name for tool in asyncio.run(server.list_tools())}
+    unknown = allowed - registered
+    if unknown:
+        raise ValueError(
+            f"{TOOLS_ENV} names unknown tools: {', '.join(sorted(unknown))}"
+        )
+
+    for name in sorted(registered - allowed):
+        server.remove_tool(name)
+    logger.info("%s: serving %d of %d tools", TOOLS_ENV, len(allowed), len(registered))
+
+
+# ------------------------------------------------------------------
 # Entrypoint (stdio only)
 # ------------------------------------------------------------------
 
@@ -1707,6 +1742,13 @@ def main():
     dotenv_path = find_dotenv(usecwd=True)
     if dotenv_path and load_dotenv(dotenv_path, override=False):
         logger.info("Loaded .env from %s", dotenv_path)
+
+    try:
+        _apply_tool_allowlist(mcp, os.environ.get(TOOLS_ENV))
+    except ValueError as exc:
+        # stdout is the MCP stream; the error goes to stderr via logging.
+        logger.error("%s", exc)
+        sys.exit(1)
 
     mcp.run(transport="stdio")
 

@@ -67,6 +67,21 @@ export CRONOMETER_ACCOUNT_TZ="America/Los_Angeles"
 When set, this takes precedence over both the value reported at login and any
 cached session, so it also overrides a stale cached timezone.
 
+#### Optional: limit the exposed tools
+
+By default every tool is registered. To expose only some of them, for example
+when the server is hosted for a client that should log food but never delete
+recipes or custom foods, list the allowed tool names, comma-separated:
+
+```bash
+export CRONOMETER_MCP_TOOLS="search_foods,get_food_details,add_food_entry,get_food_log"
+```
+
+All other tools are removed at startup, so they appear neither in `tools/list`
+nor as callable tools. An unknown name in the list stops the server with an
+error that names it. A value with commas but no tool names also stops the
+server. Leave the variable unset or blank for the full tool set.
+
 ### 3. Configure your MCP client
 
 `uvx` downloads and runs the server on demand -- no separate install step.
