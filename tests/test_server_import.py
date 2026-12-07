@@ -30,6 +30,7 @@ EXPECTED_TOOLS = {
     "get_food_log",
     "get_frequent_foods",
     "get_macro_targets",
+    "get_my_foods",
     "set_macro_targets",
     "get_nutrition_scores",
     "get_recent_foods",
@@ -104,6 +105,7 @@ def test_tool_annotations_reach_wire_model():
     assert tools["get_food_log"].annotations.read_only_hint is True
     assert tools["get_recent_foods"].annotations.read_only_hint is True
     assert tools["get_frequent_foods"].annotations.read_only_hint is True
+    assert tools["get_my_foods"].annotations.read_only_hint is True
     assert tools["add_food_entry"].annotations.read_only_hint is False
     assert tools["delete_custom_food"].annotations.destructive_hint is True
     assert tools["delete_recipe"].annotations.destructive_hint is True

@@ -677,6 +677,31 @@ class CronometerClient:
             self.get_recent_foods(), key=lambda row: row["count"], reverse=True
         )
 
+    def get_my_foods(self) -> dict:
+        """List the user's custom foods, recipes, and saved meals.
+
+        Uses the Cronometer "My Foods" library endpoint. Returns the three
+        library buckets as the API groups them: foods, recipes, and meals.
+        """
+        payload = {"config": {"call_version": 1}}
+        data = self._request("/api/v2/get_myfoods", payload)
+        if not isinstance(data, dict):
+            return {"foods": [], "recipes": [], "meals": []}
+        result = {
+            "foods": data.get("foods") if isinstance(data.get("foods"), list) else [],
+            "recipes": data.get("recipes")
+            if isinstance(data.get("recipes"), list)
+            else [],
+            "meals": data.get("meals") if isinstance(data.get("meals"), list) else [],
+        }
+        logger.info(
+            "Fetched my foods: %d foods, %d recipes, %d meals",
+            len(result["foods"]),
+            len(result["recipes"]),
+            len(result["meals"]),
+        )
+        return result
+
     # ------------------------------------------------------------------
     # Food details
     # ------------------------------------------------------------------

@@ -802,6 +802,21 @@ def _remembered_foods(
     }
 
 
+def _my_food_items(items: list[dict], kind: str) -> list[dict]:
+    results = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        results.append(
+            {
+                "food_id": item.get("id"),
+                "name": item.get("name"),
+                "kind": kind,
+            }
+        )
+    return results
+
+
 @mcp.tool(annotations=_READ_ONLY)
 def get_recent_foods(
     query: str | None = None,
@@ -859,6 +874,33 @@ def get_frequent_foods(
     """
     try:
         return _ok(_remembered_foods("frequent", query, limit))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_my_foods() -> str:
+    """List your Cronometer library: custom foods, recipes, and saved meals.
+
+    Uses the account's "My Foods" library (not the public food database and
+    not the limited recent/frequent remembered-food lists). Returns each
+    library bucket with item id and name. Use get_food_details for full
+    nutrition/serving info, or add_food_entry to log an item by food_id.
+    """
+    try:
+        client = _get_client()
+        data = client.get_my_foods()
+        foods = _my_food_items(data.get("foods", []), "custom_food")
+        recipes = _my_food_items(data.get("recipes", []), "recipe")
+        meals = _my_food_items(data.get("meals", []), "meal")
+        return _ok(
+            {
+                "count": len(foods) + len(recipes) + len(meals),
+                "foods": foods,
+                "recipes": recipes,
+                "meals": meals,
+            }
+        )
     except Exception as e:
         return _err(e)
 
