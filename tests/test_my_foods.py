@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 
 from cronometer_api_mcp import server
 from cronometer_api_mcp.client import CronometerClient
@@ -62,16 +63,34 @@ def test_get_my_foods_requests_myfoods_endpoint(tmp_path, monkeypatch):
     assert set(body) == {"config", "auth", "lastSeen"}
 
 
-def test_get_my_foods_handles_missing_or_invalid_buckets(tmp_path):
-    payload = {"foods": "bad", "recipes": None, "messages": []}
+@pytest.mark.parametrize(
+    ("payload", "location"),
+    [
+        ([], "object"),
+        ({"messages": []}, "foods"),
+        ({"foods": [], "meals": []}, "recipes"),
+        (myfoods_payload() | {"meals": None}, "meals"),
+        (myfoods_payload() | {"foods": "bad"}, "foods"),
+        (myfoods_payload() | {"recipes": [42]}, "recipes[0]"),
+        (myfoods_payload() | {"foods": [{"name": "Granola"}]}, "foods[0]"),
+        (myfoods_payload() | {"meals": [{"id": 303}]}, "meals[0]"),
+    ],
+)
+def test_get_my_foods_tool_rejects_malformed_response(
+    tmp_path, monkeypatch, payload, location
+):
     gen = myfoods_client(tmp_path, payload=payload)
     client, _ = next(gen)
+    monkeypatch.setattr(server, "_client", client)
     try:
-        result = client.get_my_foods()
+        result = json.loads(server.get_my_foods())
     finally:
         gen.close()
 
-    assert result == {"foods": [], "recipes": [], "meals": []}
+    assert result["status"] == "error"
+    assert "Invalid My Foods response" in result["message"]
+    assert location in result["message"]
+    assert "count" not in result
 
 
 def test_get_my_foods_tool_returns_slim_buckets(tmp_path, monkeypatch):
@@ -96,8 +115,8 @@ def test_get_my_foods_tool_returns_slim_buckets(tmp_path, monkeypatch):
     ]
 
 
-def test_get_my_foods_tool_handles_empty_response(tmp_path, monkeypatch):
-    gen = myfoods_client(tmp_path, payload={"messages": []})
+def test_get_my_foods_tool_handles_empty_library(tmp_path, monkeypatch):
+    gen = myfoods_client(tmp_path, payload={"foods": [], "recipes": [], "meals": []})
     client, _ = next(gen)
     monkeypatch.setattr(server, "_client", client)
     try:

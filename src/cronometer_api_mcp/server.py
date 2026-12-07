@@ -803,18 +803,9 @@ def _remembered_foods(
 
 
 def _my_food_items(items: list[dict], kind: str) -> list[dict]:
-    results = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        results.append(
-            {
-                "food_id": item.get("id"),
-                "name": item.get("name"),
-                "kind": kind,
-            }
-        )
-    return results
+    return [
+        {"food_id": item["id"], "name": item["name"], "kind": kind} for item in items
+    ]
 
 
 @mcp.tool(annotations=_READ_ONLY)
@@ -890,9 +881,9 @@ def get_my_foods() -> str:
     try:
         client = _get_client()
         data = client.get_my_foods()
-        foods = _my_food_items(data.get("foods", []), "custom_food")
-        recipes = _my_food_items(data.get("recipes", []), "recipe")
-        meals = _my_food_items(data.get("meals", []), "meal")
+        foods = _my_food_items(data["foods"], "custom_food")
+        recipes = _my_food_items(data["recipes"], "recipe")
+        meals = _my_food_items(data["meals"], "meal")
         return _ok(
             {
                 "count": len(foods) + len(recipes) + len(meals),

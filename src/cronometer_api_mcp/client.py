@@ -677,7 +677,7 @@ class CronometerClient:
             self.get_recent_foods(), key=lambda row: row["count"], reverse=True
         )
 
-    def get_my_foods(self) -> dict:
+    def get_my_foods(self) -> dict[str, list[dict]]:
         """List the user's custom foods, recipes, and saved meals.
 
         Uses the Cronometer "My Foods" library endpoint. Returns the three
@@ -686,14 +686,27 @@ class CronometerClient:
         payload = {"config": {"call_version": 1}}
         data = self._request("/api/v2/get_myfoods", payload)
         if not isinstance(data, dict):
-            return {"foods": [], "recipes": [], "meals": []}
-        result = {
-            "foods": data.get("foods") if isinstance(data.get("foods"), list) else [],
-            "recipes": data.get("recipes")
-            if isinstance(data.get("recipes"), list)
-            else [],
-            "meals": data.get("meals") if isinstance(data.get("meals"), list) else [],
-        }
+            raise CronometerError("Invalid My Foods response: expected an object.")
+
+        result = {}
+        for bucket in ("foods", "recipes", "meals"):
+            items = data.get(bucket)
+            if not isinstance(items, list):
+                raise CronometerError(
+                    f"Invalid My Foods response: expected a list for '{bucket}'."
+                )
+            for index, item in enumerate(items):
+                if (
+                    not isinstance(item, dict)
+                    or type(item.get("id")) is not int
+                    or not isinstance(item.get("name"), str)
+                ):
+                    raise CronometerError(
+                        f"Invalid My Foods response: {bucket}[{index}] must have "
+                        "an integer id and a string name."
+                    )
+            result[bucket] = items
+
         logger.info(
             "Fetched my foods: %d foods, %d recipes, %d meals",
             len(result["foods"]),
