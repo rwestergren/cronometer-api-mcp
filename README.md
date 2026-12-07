@@ -142,6 +142,7 @@ server. Leave the variable unset or blank for the full tool set.
 |------|-------------|
 | `search_foods` | Search the Cronometer food database by name |
 | `get_food_details` | Full nutrition profile and serving sizes for a food |
+| `get_my_foods` | List your custom foods, recipes, and saved meals from My Foods |
 | `get_recent_foods` | List remembered foods and their servings in the app's Most Recent order |
 | `get_frequent_foods` | Rank the same foods by Cronometer's frequency counter |
 
