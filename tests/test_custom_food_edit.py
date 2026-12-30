@@ -1,10 +1,4 @@
-"""update_custom_food / retire_custom_food / delete_recipe.
-
-The first two ride on /api/v2/add_food, which upserts: re-sending a food
-object with its existing id edits it in place, and flipping `retired` hides it
-from search and the Custom Foods list. delete_recipe uses the app's own
-/api/v2/del_food, which retires (`retire: true`) or deletes outright.
-"""
+"""Custom food and recipe edits, retirement, and deletion."""
 
 from __future__ import annotations
 
@@ -19,6 +13,7 @@ from cronometer_api_mcp.client import CronometerError
 
 FOOD_ID = 81460655
 OK = {"result": "SUCCESS", "id": FOOD_ID}
+DELETED = {"result": "SUCCESS", "messages": []}
 
 
 def custom_food(**overrides) -> dict:
@@ -465,21 +460,28 @@ def test_update_custom_food_raises_when_server_returns_other_id(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_retire_custom_food_resends_food_with_retired_flag(tmp_path):
-    client, state = make_cold_client(tmp_path, [custom_food(), OK])
+def test_retire_custom_food_skips_upsert_to_avoid_creating_a_copy(tmp_path):
+    client, state = make_cold_client(tmp_path, [custom_food(), DELETED])
 
     result = client.retire_custom_food(FOOD_ID)
 
-    data = state["payloads"][1]["data"]
-    assert data["id"] == FOOD_ID
-    assert data["retired"] is True
-    assert data["name"] == "Test Food"
-    assert "messages" not in data
+    _, delete = state["payloads"]
+    assert delete["id"] == FOOD_ID
+    assert delete["retire"] is True
+    assert "data" not in delete
     assert result == {"food_id": FOOD_ID, "name": "Test Food", "retired": True}
 
 
-def test_retire_custom_food_refuses_database_foods(tmp_path):
-    client, state = make_cold_client(tmp_path, [custom_food(source="USDA"), OK])
+def test_retire_custom_food_leaves_retired_versions_alone(tmp_path):
+    food = custom_food(retired=True, duplicateOf=FOOD_ID + 1)
+    client, state = make_cold_client(tmp_path, [food])
+    assert client.retire_custom_food(FOOD_ID)["retired"] is True
+    assert state["post"] == 1
+
+
+@pytest.mark.parametrize("food", [custom_food(source="USDA"), custom_food(owner=43)])
+def test_retire_custom_food_refuses_other_foods(tmp_path, food):
+    client, state = make_cold_client(tmp_path, [food, OK])
 
     with pytest.raises(CronometerError, match="not a custom food"):
         client.retire_custom_food(FOOD_ID)
@@ -499,8 +501,6 @@ def test_retire_custom_food_refuses_recipes(tmp_path):
 # ---------------------------------------------------------------------------
 # delete_recipe
 # ---------------------------------------------------------------------------
-
-DELETED = {"result": "SUCCESS", "messages": []}
 
 
 def test_delete_recipe_retires_by_default(tmp_path):
@@ -612,9 +612,8 @@ def test_delete_recipe_raises_when_server_fails(tmp_path):
 
 
 def test_edit_holds_the_food_lock_from_fetch_through_save(tmp_path):
-    """Both the get_food and the add_food of an update or retire happen with
-    the food's lock held, and it is released afterwards."""
-    client, _ = make_cold_client(tmp_path, [custom_food(), OK, custom_food(), OK])
+    """Hold the lock across each read and write, then release it."""
+    client, _ = make_cold_client(tmp_path, [custom_food(), OK, custom_food(), DELETED])
     lock = client._food_lock(FOOD_ID)
     seen: list[tuple[str, bool]] = []
     real_post = client._http.post
@@ -632,7 +631,7 @@ def test_edit_holds_the_food_lock_from_fetch_through_save(tmp_path):
         ("/api/v2/get_food", True),
         ("/api/v2/add_food", True),
         ("/api/v2/get_food", True),
-        ("/api/v2/add_food", True),
+        ("/api/v2/del_food", True),
     ]
     assert not lock.locked()
     assert client._food_lock(FOOD_ID) is lock  # one lock per food id
@@ -643,7 +642,9 @@ def test_concurrent_edits_of_one_food_are_serialized(tmp_path):
     fetch-modify-save cycles would clobber each other (or resurrect a food
     the other just retired). The second caller must not fetch until the first
     has saved."""
-    client, state = make_cold_client(tmp_path, [custom_food(), OK, custom_food(), OK])
+    client, state = make_cold_client(
+        tmp_path, [custom_food(), OK, custom_food(), DELETED]
+    )
     first_fetched = threading.Event()
     release_first = threading.Event()
     calls: list[tuple[str, str]] = []
@@ -683,10 +684,10 @@ def test_concurrent_edits_of_one_food_are_serialized(tmp_path):
         ("first", "/api/v2/get_food"),
         ("first", "/api/v2/add_food"),
         ("second", "/api/v2/get_food"),
-        ("second", "/api/v2/add_food"),
+        ("second", "/api/v2/del_food"),
     ]
     assert state["payloads"][1]["data"]["name"] == "A"
-    assert state["payloads"][3]["data"]["retired"] is True
+    assert state["payloads"][3]["retire"] is True
 
 
 # ---------------------------------------------------------------------------

@@ -895,16 +895,19 @@ class CronometerClient:
     def _save_custom_food(self, food: dict) -> dict:
         """Re-send a full food object to /api/v2/add_food, which upserts.
 
-        A non-zero id edits that food in place (verified against the live API:
-        the id, measure ids and unchanged nutrients all survive). The server
-        tacks FOOD_CHANGED sync messages onto get_food responses; those are not
-        food data and are dropped before sending.
+        Meal edits can return a replacement ID; update_custom_meal verifies
+        the link. Drop FOOD_CHANGED sync messages from get_food responses.
         """
         data = copy.deepcopy(food)
         data.pop("messages", None)
         payload = {"data": data, "config": {"call_version": 1}}
         resp = self._request("/api/v2/add_food", payload)
-        if resp.get("id") != data["id"]:
+        saved_id = resp.get("id")
+        if (
+            type(saved_id) is not int
+            or saved_id <= 0
+            or (saved_id != data["id"] and data.get("meal") is not True)
+        ):
             raise CronometerError(f"Failed to save custom food {data['id']}: {resp}")
         return resp
 
@@ -923,20 +926,22 @@ class CronometerClient:
         might create a private copy or fail), so only source "Custom" -- what
         get_food reports for user-created foods -- may be edited or retired.
 
-        User-created recipes report source "Custom" too, but they carry an
-        `ingredients` array their nutrient totals are derived from, and their
-        measures follow different rules. Editing one as a plain food would
-        leave it inconsistent, so recipes are refused as well.
+        Recipes and meals report source "Custom" too, but their ingredients
+        and serving measures need different handling.
         """
         food = self.get_food(food_id)
-        if food.get("source") != "Custom":
+        if (
+            food.get("id") != food_id
+            or food.get("source") != "Custom"
+            or (food.get("owner") is not None and food["owner"] != self.user_id)
+        ):
             raise CronometerError(
-                f"Food {food_id} ({food.get('name')!r}) is not a custom food "
-                f"(source={food.get('source')!r}); only custom foods can be edited"
+                f"Food {food_id} ({food.get('name')!r}) is not a custom food you created "
+                f"(source={food.get('source')!r})"
             )
-        if food.get("ingredients"):
+        if food.get("ingredients") or food.get("meal"):
             raise CronometerError(
-                f"Food {food_id} ({food.get('name')!r}) is a recipe; only plain "
+                f"Food {food_id} ({food.get('name')!r}) is a recipe or meal; only plain "
                 f"custom foods can be edited or deleted"
             )
         return food
@@ -1101,18 +1106,26 @@ class CronometerClient:
     def retire_custom_food(self, food_id: int) -> dict:
         """Retire (soft-delete) a user-created custom food.
 
-        Sets `retired` on the food and saves it. A retired food drops out of
-        search and the Custom Foods list but stays readable by id and keeps
-        existing diary entries intact. It is idempotent.
+        A retired food leaves search and My Foods, stays readable by ID, and
+        keeps existing diary entries intact.
 
         Returns {"food_id": int, "name": str, "retired": True}.
         """
         with self._food_lock(food_id):
             food = self._get_custom_food(food_id)
-            food["retired"] = True
-            self._save_custom_food(food)
+            if not food.get("retired"):
+                self._delete_food(food_id, "custom food", permanent=False)
         logger.info("Retired custom food %r (id=%d)", food.get("name"), food_id)
         return {"food_id": food_id, "name": food.get("name"), "retired": True}
+
+    def _delete_food(self, food_id: int, kind: str, *, permanent: bool) -> None:
+        # Re-saving with retired=True can create an active replacement food.
+        payload: dict = {"id": food_id, "config": {"call_version": 1}}
+        if not permanent:
+            payload["retire"] = True
+        data = self._request("/api/v2/del_food", payload)
+        if data.get("result") != "SUCCESS":
+            raise CronometerError(f"Failed to delete {kind} {food_id}: {data}")
 
     def delete_recipe(self, food_id: int, *, permanent: bool = False) -> dict:
         """Delete a user-created recipe or saved meal.
@@ -1133,19 +1146,21 @@ class CronometerClient:
         Returns {"food_id": int, "name": str, "meal": bool, "permanent": bool},
         with a warning if deletion succeeded but recent-foods cleanup failed.
         """
+        return self._delete_recipe_or_meal(
+            food_id, permanent=permanent, meal_only=False
+        )
+
+    def delete_custom_meal(self, food_id: int, *, permanent: bool = False) -> dict:
+        """Retire a saved meal. Permanent deletion also deletes its diary history."""
+        return self._delete_recipe_or_meal(food_id, permanent=permanent, meal_only=True)
+
+    def _delete_recipe_or_meal(
+        self, food_id: int, *, permanent: bool, meal_only: bool
+    ) -> dict:
         with self._food_lock(food_id):
-            food = self.get_food(food_id)
-            if food.get("source") != "Custom" or not food.get("ingredients"):
-                raise CronometerError(
-                    f"Food {food_id} ({food.get('name')!r}) is not a recipe or "
-                    f"meal you created; use delete_custom_food for custom foods"
-                )
-            payload: dict = {"id": food_id, "config": {"call_version": 1}}
-            if not permanent:
-                payload["retire"] = True
-            data = self._request("/api/v2/del_food", payload)
-            if data.get("result") != "SUCCESS":
-                raise CronometerError(f"Failed to delete recipe {food_id}: {data}")
+            food = self._get_recipe_or_meal(food_id, meal_only=meal_only)
+            kind = "meal" if food.get("meal") else "recipe"
+            self._delete_food(food_id, kind, permanent=permanent)
             result = {
                 "food_id": food_id,
                 "name": food.get("name"),
@@ -1160,25 +1175,152 @@ class CronometerClient:
                     )
                 except Exception as exc:
                     logger.warning(
-                        "Recipe %d deleted, but recent-foods cleanup failed: %s",
+                        "%s %d deleted, but recent-foods cleanup failed: %s",
+                        kind.capitalize(),
                         food_id,
                         exc,
                     )
                     result["warning"] = (
-                        "Recipe was permanently deleted, but its recent-foods "
+                        f"{kind.capitalize()} was permanently deleted, but its recent-foods "
                         "entry could not be cleared."
                     )
         logger.info(
-            "%s recipe %r (id=%d)",
+            "%s %s %r (id=%d)",
             "Deleted" if permanent else "Retired",
+            kind,
             food.get("name"),
             food_id,
         )
         return result
 
     # ------------------------------------------------------------------
-    # Recipe creation
+    # Custom meals and recipes
     # ------------------------------------------------------------------
+
+    def _get_recipe_or_meal(self, food_id: int, *, meal_only: bool = False) -> dict:
+        food = self.get_food(food_id)
+        if (
+            food.get("id") != food_id
+            or food.get("source") != "Custom"
+            or not isinstance(food.get("ingredients"), list)
+            or not food["ingredients"]
+            or (meal_only and food.get("meal") is not True)
+            or (food.get("owner") is not None and food["owner"] != self.user_id)
+        ):
+            kind = "custom meal" if meal_only else "recipe or meal"
+            raise CronometerError(
+                f"Food {food_id} ({food.get('name')!r}) is not a {kind} you created"
+            )
+        return food
+
+    def add_custom_meal(self, name: str, ingredients: list[tuple]) -> dict:
+        """Save a reusable combination of foods without logging it.
+
+        Ingredients are (food_id, grams[, measure_id]). For named units use
+        grams = units * measure["value"] / measure["amount"], including mL.
+        The returned measure_id, translation_id, and grams log one whole meal.
+        """
+        if not name.strip():
+            raise ValueError("name must not be empty")
+        if not ingredients:
+            raise ValueError("add_custom_meal requires at least one ingredient")
+        rows = self._meal_ingredients(ingredients)
+        # A native meal has one reference serving, even if its items use
+        # different units. Cronometer derives the nutrition from the rows.
+        measures = [
+            {
+                "id": 0,
+                "name": "full recipe",
+                "value": 1.0,
+                "amount": 1.0,
+                "type": "Recipe",
+            }
+        ]
+        food_id = self._create_ingredient_food(
+            name, rows, measures, meal=True, nutrients=[]
+        )
+        return self._verified_meal(food_id, name, rows)
+
+    def _verified_meal(
+        self,
+        food_id: int,
+        name: str,
+        rows: list[dict],
+        *,
+        previous_id: int | None = None,
+    ) -> dict:
+        """Confirm the saved version and return its current logging IDs."""
+        try:
+            if previous_id is not None:
+                old = self._get_recipe_or_meal(previous_id, meal_only=True)
+                if not old.get("retired") or old.get("duplicateOf") != food_id:
+                    raise CronometerError(
+                        f"Unexpected replacement for meal {previous_id}"
+                    )
+            food = self._get_recipe_or_meal(food_id, meal_only=True)
+            if food.get("retired") or food.get("name") != name:
+                raise CronometerError("Expected an active meal with the requested name")
+            saved = food["ingredients"]
+            if len(saved) != len(rows) or any(
+                a["foodId"] != b["foodId"]
+                or a["measureId"] != b["measureId"]
+                or not math.isclose(a["grams"], b["grams"], rel_tol=1e-6)
+                for a, b in zip(saved, rows)
+            ):
+                raise CronometerError("Saved ingredients differ from the request")
+            serving = meal_serving(food)
+            if serving is None:
+                raise CronometerError("Missing whole-meal measure")
+            if not any(item["id"] == food_id for item in self.get_my_foods()["meals"]):
+                raise CronometerError("Missing from the Custom Meals list")
+        except Exception as exc:
+            raise CronometerError(
+                f"Cronometer saved food {food_id} but the custom meal could not be "
+                f"verified. Check My Foods before retrying: {exc}"
+            ) from exc
+        result = {
+            "food_id": food_id,
+            "name": food["name"],
+            "meal": True,
+            "ingredient_count": len(saved),
+            **serving,
+        }
+        if previous_id is not None:
+            result["previous_food_id"] = previous_id
+        return result
+
+    def update_custom_meal(
+        self,
+        food_id: int,
+        name: str | None = None,
+        ingredients: list[tuple] | None = None,
+    ) -> dict:
+        """Rename or replace meal items. Use the returned IDs for subsequent calls."""
+        if name is None and ingredients is None:
+            raise ValueError("update_custom_meal needs name or ingredients")
+        if name is not None and not name.strip():
+            raise ValueError("name must not be empty")
+        if ingredients is not None and not ingredients:
+            raise ValueError("ingredients must not be empty")
+
+        with self._food_lock(food_id):
+            food = self._get_recipe_or_meal(food_id, meal_only=True)
+            if food.get("retired"):
+                raise CronometerError(
+                    f"Meal {food_id} is retired; check get_my_foods for the current ID"
+                )
+            if ingredients is not None:
+                food["ingredients"] = self._meal_ingredients(ingredients, food_id)
+                food["nutrients"] = []
+            if name is not None:
+                _rename_food(food, name)
+            saved_id = self._save_custom_food(food)["id"]
+            return self._verified_meal(
+                saved_id,
+                food["name"],
+                food["ingredients"],
+                previous_id=food_id if saved_id != food_id else None,
+            )
 
     def create_recipe(
         self,
@@ -1192,7 +1334,7 @@ class CronometerClient:
         """Create a recipe -- a food composed of other foods -- in Cronometer.
 
         Recipes go through the same /api/v2/add_food endpoint as custom foods;
-        what makes a food a recipe is the presence of an `ingredients` array.
+        they have an `ingredients` array and the `meal` flag is unset.
         Each ingredient references another food by ID plus a gram weight, and
         the recipe stores a nutrient profile aggregated from those ingredients.
 
@@ -1249,6 +1391,37 @@ class CronometerClient:
             },
         ]
 
+        food_id = self._create_ingredient_food(
+            name,
+            ingredient_rows,
+            measures,
+            meal=False,
+            nutrients=nutrients,
+            comments=comments,
+        )
+        logger.info(
+            "Created recipe %r (id=%d, %d ingredients, %.1fg batch)",
+            name,
+            food_id,
+            len(ingredient_rows),
+            total_grams,
+        )
+        return {
+            "food_id": food_id,
+            "total_grams": total_grams,
+            "ingredient_count": len(ingredient_rows),
+        }
+
+    def _create_ingredient_food(
+        self,
+        name: str,
+        ingredient_rows: list[dict],
+        measures: list[dict],
+        *,
+        meal: bool,
+        nutrients: list[dict],
+        comments: str | None = None,
+    ) -> int:
         payload = {
             "data": {
                 "id": 0,
@@ -1264,29 +1437,20 @@ class CronometerClient:
                 "measures": measures,
                 "labelType": "AMERICAN_2016",
                 "nutrients": nutrients,
-                "properties": {"advancedServingSize": "false"},
+                "properties": {} if meal else {"advancedServingSize": "false"},
                 "foodTags": [],
             },
             "config": {"call_version": 1},
         }
+        if meal:
+            payload["data"]["meal"] = True
 
         data = self._request("/api/v2/add_food", payload)
         food_id = data.get("id")
-        if not food_id:
-            raise CronometerError(f"Failed to create recipe: {data}")
-
-        logger.info(
-            "Created recipe %r (id=%d, %d ingredients, %.1fg batch)",
-            name,
-            food_id,
-            len(ingredient_rows),
-            total_grams,
-        )
-        return {
-            "food_id": food_id,
-            "total_grams": total_grams,
-            "ingredient_count": len(ingredient_rows),
-        }
+        if type(food_id) is not int or food_id <= 0:
+            kind = "custom meal" if meal else "recipe"
+            raise CronometerError(f"Failed to create {kind}: {data}")
+        return food_id
 
     def update_recipe(
         self,
@@ -1339,15 +1503,11 @@ class CronometerClient:
             raise ValueError("ingredients must not be empty")
 
         with self._food_lock(food_id):
-            food = self.get_food(food_id)
-            if food.get("source") != "Custom" or not food.get("ingredients"):
-                raise CronometerError(
-                    f"Food {food_id} ({food.get('name')!r}) is not a recipe you created"
-                )
+            food = self._get_recipe_or_meal(food_id)
             if food.get("meal"):
                 raise CronometerError(
-                    f"Food {food_id} ({food.get('name')!r}) is a saved meal; only "
-                    f"recipes can be edited"
+                    f"Food {food_id} ({food.get('name')!r}) is a saved meal; "
+                    "use update_custom_meal"
                 )
 
             measures = food.get("measures") or []
@@ -1392,9 +1552,7 @@ class CronometerClient:
                     )
                 default["value"] = serving_grams
             if name is not None:
-                food["name"] = name
-                for t in food.get("translations") or []:
-                    t["name"] = name
+                _rename_food(food, name)
             if comments is not None:
                 food["comments"] = comments
 
@@ -1407,15 +1565,10 @@ class CronometerClient:
             "ingredient_count": len(food["ingredients"]),
         }
 
-    def _recipe_ingredients(
+    def _resolve_ingredients(
         self, ingredients: list[tuple]
-    ) -> tuple[list[dict], list[dict], float]:
-        """Resolve recipe ingredients and the recipe's nutrient profile.
-
-        Shared by create_recipe and update_recipe; see create_recipe for the
-        ingredient tuple format. Returns (ingredient rows, nutrients per 100 g
-        of the batch, total batch grams).
-        """
+    ) -> tuple[list[dict], dict[int, dict]]:
+        """Build meal or recipe rows and return the resolved foods by ID."""
         # Normalize to (food_id, grams, measure_id|None) and validate up front so
         # a malformed entry fails before any network call.
         parsed: list[tuple[int, float, int | None]] = []
@@ -1430,24 +1583,27 @@ class CronometerClient:
                     f"Each ingredient must be (food_id, grams) or "
                     f"(food_id, grams, measure_id); got {item!r}"
                 )
-            if grams <= 0:
+            if type(food_id) not in (int, str) or int(food_id) <= 0:
+                raise ValueError(f"Invalid ingredient food_id: {food_id!r}")
+            if (
+                type(grams) not in (int, float)
+                or not math.isfinite(grams)
+                or grams <= 0
+            ):
                 raise ValueError(
                     f"Ingredient grams must be positive; food {food_id} got {grams!r}"
                 )
             parsed.append((int(food_id), float(grams), measure_id))
 
-        total_grams = sum(g for _, g, _ in parsed)
-
         # One batch call resolves every ingredient's measures, translation, and
         # per-100g nutrient profile.
-        foods = self.get_foods([fid for fid, _, _ in parsed])
+        foods = self.get_foods(list(dict.fromkeys(fid for fid, _, _ in parsed)))
         food_by_id = {f.get("id"): f for f in foods if isinstance(f, dict)}
         missing = [fid for fid, _, _ in parsed if fid not in food_by_id]
         if missing:
             raise CronometerError(f"Ingredient food IDs not found: {missing}")
 
         ingredient_rows: list[dict] = []
-        batch_totals: dict[int, float] = {}
         for food_id, grams, measure_id in parsed:
             food = food_by_id[food_id]
             if measure_id is None:
@@ -1462,7 +1618,33 @@ class CronometerClient:
                     "value": grams,
                 }
             )
-            # Ingredient nutrients are per-100g; accumulate the batch total.
+        return ingredient_rows, food_by_id
+
+    def _meal_ingredients(
+        self, ingredients: list[tuple], meal_id: int | None = None
+    ) -> list[dict]:
+        rows, foods = self._resolve_ingredients(ingredients)
+        for row in rows:
+            food_id, measure_id = row["foodId"], row["measureId"]
+            if food_id == meal_id:
+                raise ValueError("A meal cannot contain itself")
+            measures = foods[food_id].get("measures") or []
+            if type(measure_id) is not int or not any(
+                m.get("id") == measure_id for m in measures
+            ):
+                raise ValueError(f"Unknown measure {measure_id!r} for food {food_id}")
+        return rows
+
+    def _recipe_ingredients(
+        self, ingredients: list[tuple]
+    ) -> tuple[list[dict], list[dict], float]:
+        """Build weight-based recipe rows and aggregate nutrients per 100 g."""
+        ingredient_rows, food_by_id = self._resolve_ingredients(ingredients)
+        total_grams = sum(row["grams"] for row in ingredient_rows)
+        batch_totals: dict[int, float] = {}
+        for row in ingredient_rows:
+            food = food_by_id[row["foodId"]]
+            grams = row["grams"]
             for n in food.get("nutrients", []):
                 if not isinstance(n, dict):
                     continue
@@ -1685,7 +1867,8 @@ class CronometerClient:
                         (measureId field) or get_food() (defaultMeasureId or measures[].id).
                         0 is only valid for user-created custom foods; database-sourced
                         foods (CRDB/NCCDB/FDC) require a real measure ID.
-            grams: Weight in grams, or a reference-serving count for Recipe measures.
+            grams: API amount: grams for weight, scaled measure value for Volume
+                or Atomic units, or a reference-serving count for Recipe measures.
             translation_id: Translation ID (from search results, usually 0).
             day: Date to log to. Defaults to today.
             diary_group: Group number from get_diary_groups, including 0.
@@ -3107,8 +3290,34 @@ class CronometerClient:
 # ======================================================================
 
 
+def meal_serving(food: dict) -> dict | None:
+    """Resolve one whole meal, preferring the default among duplicate measures."""
+    measures = food.get("measures") or []
+    for measure in sorted(
+        measures, key=lambda m: m.get("id") != food.get("defaultMeasureId")
+    ):
+        if (
+            measure.get("type") == "Recipe"
+            and measure.get("value") == 1
+            and measure.get("id")
+            and measure.get("name") != "g"
+        ):
+            return {
+                "measure_id": measure["id"],
+                "translation_id": _translation_id(food),
+                "grams": 1.0,
+            }
+    return None
+
+
+def _rename_food(food: dict, name: str) -> None:
+    food["name"] = name
+    for translation in food.get("translations") or []:
+        translation["name"] = name
+
+
 def _gram_measure_id(food: dict) -> int:
-    """Return the food's gram measure ID, for use as a recipe ingredient.
+    """Return the food's gram measure ID, for use as an ingredient.
 
     Ingredient measures are display metadata -- Cronometer renders the amount
     as grams / measure value -- so the 1-gram measure makes the UI show the
