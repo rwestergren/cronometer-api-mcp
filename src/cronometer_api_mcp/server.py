@@ -10,13 +10,15 @@ import threading
 from datetime import date, time, timedelta
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
+from pathlib import Path
 from typing import Annotated, Literal
 
+from mcp.extensions.skills.server import Skills
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .client import CronometerClient
+from .client import CronometerClient, meal_serving
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -78,6 +80,7 @@ mcp = MCPServer(
         "days only. Relative dates are resolved at call time in the account timezone."
     ),
     version=_server_version(),
+    extensions=[Skills(Path(__file__).parent / "skills")],
 )
 
 _client: CronometerClient | None = None
@@ -420,14 +423,16 @@ def add_food_entry(
 ) -> str:
     """Add a food entry to the Cronometer diary.
 
-    For remembered foods, reuse food_id and reference_serving's measure_id,
-    translation_id, and grams from get_recent_foods or get_frequent_foods.
+    For saved meals and remembered foods, reuse food_id and reference_serving's
+    measure_id, translation_id, and grams from get_food_details, get_recent_foods,
+    or get_frequent_foods. Log a whole meal once, without its individual items.
     Otherwise use search_foods and get_food_details to resolve a serving.
 
     Args:
-        food_id: Numeric food ID from food search or remembered-food results.
+        food_id: Numeric food ID from search, My Foods, or a newly saved item.
         measure_id: Measure/unit ID from food details or reference_serving.
-        grams: Weight in grams, or a reference-serving count for Recipe measures.
+        grams: API amount: weight in grams, scaled measure value for Volume or
+               Atomic, or a reference-serving count for Recipe measures.
                Reuse a remembered serving's value unchanged to repeat its amount.
         date: Date to log as YYYY-MM-DD (defaults to today).
         translation_id: Translation ID from search results (usually 0).
@@ -941,11 +946,12 @@ def search_foods(query: str) -> str:
 def get_food_details(food_id: int) -> str:
     """Get detailed food information including nutrition and serving sizes.
 
-    Use this after search_foods to get the full nutrient profile and
-    available measure_ids needed for add_food_entry.
+    Returns the measure_ids add_food_entry needs. For named units (including
+    mL), grams = units × measure.grams / measure.quantity. To log a whole
+    meal, reuse its reference_serving when available.
 
     Args:
-        food_id: Food ID from search_foods results.
+        food_id: Food ID from search_foods or get_my_foods.
     """
     try:
         client = _get_client()
@@ -972,8 +978,14 @@ def get_food_details(food_id: int) -> str:
             "barcodes": data.get("barcodes", []),
             "nutrients": data.get("nutrients", []),
         }
+        if data.get("retired"):
+            result["retired"] = True
+            if data.get("duplicateOf"):
+                result["replacement_food_id"] = data["duplicateOf"]
         if data.get("ingredients"):
-            # Recipes and meals: in the shape add_recipe/update_recipe take.
+            result["meal"] = bool(data.get("meal"))
+            if result["meal"] and not data.get("retired"):
+                result["reference_serving"] = meal_serving(data)
             result["ingredients"] = [
                 {
                     "food_id": i.get("foodId"),
@@ -1008,9 +1020,10 @@ def add_custom_food(
     serving_grams: float = 100.0,
     barcodes: list[str] | None = None,
 ) -> str:
-    """Create a custom food in Cronometer with specified nutrition.
+    """Save a missing product or food with explicitly supplied nutrition.
 
-    Nutrient amounts should be for the full serving size specified.
+    Check search_foods and get_my_foods first. Use add_custom_meal for a
+    reusable combination of existing foods. Amounts are per full serving.
     After creation, use the returned food_id with add_food_entry to log it.
 
     Args:
@@ -1095,8 +1108,7 @@ def update_custom_food(
     Only the arguments you pass change; everything else keeps its current
     value. Find the food_id with search_foods (source "Custom") or
     get_food_details. Diary entries that already use the food pick up the
-    new values. Recipes cannot be edited with this tool, even though they
-    also show as source "Custom".
+    new values. Use update_recipe or update_custom_meal for items with ingredients.
 
     Nutrient amounts are per serving: the food's default serving, or
     serving_grams when you pass it. To change the serving weight without
@@ -1163,8 +1175,7 @@ def delete_custom_food(food_id: int) -> str:
 
     The food disappears from search and from the Custom Foods list. Diary
     entries that already use it are kept, and get_food_details can still read
-    it by ID. Database foods (USDA, NCCDB, CRDB, ...) and recipes cannot be
-    deleted with this tool.
+    it by ID. Only plain custom foods can be retired with this tool.
 
     Args:
         food_id: ID of the custom food to delete.
@@ -1172,13 +1183,7 @@ def delete_custom_food(food_id: int) -> str:
     try:
         client = _get_client()
         result = client.retire_custom_food(food_id)
-        return _ok(
-            {
-                "food_id": result["food_id"],
-                "name": result["name"],
-                "retired": True,
-            }
-        )
+        return _ok(result)
     except Exception as e:
         return _err(e)
 
@@ -1209,8 +1214,56 @@ def delete_recipe(food_id: int, permanent: bool = False) -> str:
 
 
 # ------------------------------------------------------------------
-# Recipe creation
+# Custom meals and recipes
 # ------------------------------------------------------------------
+
+
+@mcp.tool(annotations=_WRITE)
+def add_custom_meal(name: str, ingredients: list[dict]) -> str:
+    """Save a reusable combination of existing foods as a Cronometer Custom Meal.
+
+    Check get_my_foods first. Each ingredient needs food_id and grams, plus
+    optional measure_id from get_food_details. Cronometer derives nutrition.
+    To log one meal, pass the returned food_id, measure_id, translation_id,
+    and grams to add_food_entry. Saving alone leaves the diary unchanged.
+    """
+    try:
+        parsed = _parse_ingredients(ingredients)
+        return _ok(_get_client().add_custom_meal(name, ingredients=parsed))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def update_custom_meal(
+    food_id: int, name: str | None = None, ingredients: list[dict] | None = None
+) -> str:
+    """Rename a Custom Meal or replace its entire ingredient list.
+
+    Read get_food_details first. Each ingredient needs food_id and grams,
+    with optional measure_id. Omitted fields keep their current values.
+    Use the returned IDs: Cronometer may retire the old version.
+    """
+    try:
+        parsed = _parse_ingredients(ingredients) if ingredients is not None else None
+        return _ok(
+            _get_client().update_custom_meal(food_id, name=name, ingredients=parsed)
+        )
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def delete_custom_meal(food_id: int, permanent: bool = False) -> str:
+    """Retire a Custom Meal, preserving diary entries by default.
+
+    Only use permanent=True on explicit request: it also removes all diary
+    entries that logged this meal.
+    """
+    try:
+        return _ok(_get_client().delete_custom_meal(food_id, permanent=permanent))
+    except Exception as e:
+        return _err(e)
 
 
 @mcp.tool(annotations=_WRITE)
@@ -1221,14 +1274,10 @@ def add_recipe(
     serving_grams: float | None = None,
     comments: str | None = None,
 ) -> str:
-    """Create a recipe in Cronometer from other foods in the database.
+    """Create a weight-based recipe with batch portions or recipe notes.
 
-    Unlike add_custom_food, which takes hand-entered nutrition, a recipe
-    references existing foods by ID and Cronometer derives the full nutrient
-    profile (including micronutrients) from those ingredients.
-
-    Use search_foods to find each ingredient's food_id. After creation, use
-    the returned food_id with add_food_entry to log it.
+    For a reusable combination of foods, use add_custom_meal. Find ingredients
+    with search_foods. After creation, use add_food_entry to log a portion.
 
     Args:
         name: Recipe name.
@@ -1314,7 +1363,7 @@ def update_recipe(
 
 
 def _parse_ingredients(ingredients: list[dict]) -> list[tuple]:
-    """Turn the tools' ingredient dicts into create_recipe tuples."""
+    """Turn the tools' ingredient dicts into meal and recipe tuples."""
     parsed = []
     for item in ingredients:
         if "food_id" not in item or "grams" not in item:
@@ -1336,9 +1385,8 @@ def import_recipe(ingredients: str, name: str | None = None) -> str:
     per line, and the server matches each to a food and converts the amount to
     grams. No need to call search_foods first.
 
-    Prefer this when the user describes ingredients in their own words. Use
-    add_recipe instead when you have exact food_ids and gram weights -- e.g. the
-    user confirmed specific foods from search_foods results.
+    Use this for a recipe supplied as text. With known food IDs and weights,
+    use add_recipe for a batch or add_custom_meal for a saved combination.
 
     Matching is fuzzy, so report the returned matches back to the user for
     confirmation. Unresolved lines are listed under "unmatched" and excluded

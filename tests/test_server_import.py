@@ -14,12 +14,14 @@ import threading
 EXPECTED_TOOLS = {
     "add_biometric",
     "add_custom_food",
+    "add_custom_meal",
     "add_exercise",
     "add_food_entry",
     "add_note",
     "add_recipe",
     "copy_day",
     "delete_custom_food",
+    "delete_custom_meal",
     "delete_recipe",
     "get_biometrics",
     "get_daily_nutrition",
@@ -42,6 +44,7 @@ EXPECTED_TOOLS = {
     "search_foods",
     "set_macro_split",
     "update_custom_food",
+    "update_custom_meal",
     "update_food_entry",
     "update_note",
     "update_recipe",
@@ -107,6 +110,9 @@ def test_tool_annotations_reach_wire_model():
     assert tools["get_frequent_foods"].annotations.read_only_hint is True
     assert tools["get_my_foods"].annotations.read_only_hint is True
     assert tools["add_food_entry"].annotations.read_only_hint is False
+    assert tools["add_custom_meal"].annotations.idempotent_hint is False
+    assert tools["update_custom_meal"].annotations.destructive_hint is True
+    assert tools["delete_custom_meal"].annotations.destructive_hint is True
     assert tools["delete_custom_food"].annotations.destructive_hint is True
     assert tools["delete_recipe"].annotations.destructive_hint is True
 

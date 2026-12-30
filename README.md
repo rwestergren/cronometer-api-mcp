@@ -19,7 +19,8 @@ Unlike [cronometer-mcp](https://github.com/cphoskins/cronometer-mcp), which take
 - **Nutrition data** -- daily macro/micro totals and nutrition scores with per-nutrient confidence
 - **Food search** -- search the Cronometer food database, get detailed nutrition info
 - **Diary management** -- add/remove entries, copy days, mark days complete
-- **Custom foods** -- create foods with custom nutrition data
+- **My Foods** -- manage custom foods, native Custom Meals, and recipes
+- **Skills over MCP** -- on-demand food logging guidance for compatible clients
 - **Macro targets** -- read weekly schedule and saved templates
 - **Fasting** -- view history and aggregate statistics
 - **Biometrics** -- weight, body fat, heart rate, and other tracked metrics over a date range
@@ -126,6 +127,19 @@ server. Leave the variable unset or blank for the full tool set.
 }
 ```
 
+## Food logging skill
+
+The server publishes [food-logging](src/cronometer_api_mcp/skills/food-logging/SKILL.md)
+through the official [`io.modelcontextprotocol/skills` extension](https://modelcontextprotocol.io/extensions/skills/overview).
+Clients discover the name and description first and read the instructions on
+demand. With the configuration above, [OpenCode](https://opencode.ai/docs/skills/#mcp-skills)
+exposes `cronometer:food-logging`. No separate skill installation is required.
+
+The skill covers finding saved items, converting portions, deciding what to
+save, and avoiding duplicate entries. It remains readable with a tool allowlist;
+`CRONOMETER_MCP_TOOLS` still controls which tools are listed and callable.
+Clients without Skills support can use the same tools directly.
+
 ## Available Tools
 
 ### Food Log & Nutrition
@@ -157,6 +171,9 @@ server. Leave the variable unset or blank for the full tool set.
 | `add_custom_food` | Create a custom food with specified nutrition and optional barcodes |
 | `update_custom_food` | Edit a custom food in place: name, nutrition, serving size, or barcodes |
 | `delete_custom_food` | Retire a custom food so it leaves search and the Custom Foods list (existing diary entries are kept) |
+| `add_custom_meal` | Save a reusable combination of existing foods and return the IDs and amount for logging one meal |
+| `update_custom_meal` | Rename a saved meal or replace its ingredients and return the current logging IDs |
+| `delete_custom_meal` | Retire a saved meal by default, keeping diary entries. `permanent=true` also deletes its diary history |
 | `delete_recipe` | Delete a recipe or saved meal: retired by default (diary entries are kept), or permanently, which also removes the diary entries that logged it |
 | `add_recipe` | Create a recipe from existing foods referenced by ID and gram weight |
 | `update_recipe` | Edit a recipe in place: name, ingredients and amounts, serving size, or notes; nutrition is recalculated |
@@ -182,6 +199,36 @@ server. Leave the variable unset or blank for the full tool set.
 | `add_biometric` | Record a biometric reading such as a weight or body fat |
 
 All date parameters use `YYYY-MM-DD` format and default to today when omitted.
+
+### Custom Meals
+
+`add_custom_meal` saves foods you eat together without logging them.
+Cronometer calculates nutrition from the ingredients.
+
+Find food IDs with `get_my_foods` or `search_foods` and measures with
+`get_food_details`. Replace the sample IDs below with yours:
+
+```json
+{
+  "name": "Breakfast",
+  "ingredients": [
+    {"food_id": 101, "grams": 150},
+    {"food_id": 202, "grams": 30, "measure_id": 303}
+  ]
+}
+```
+
+For named units (including mL), use
+`grams = units × measure.grams / measure.quantity`. If the server can't verify
+the save, check `get_my_foods` before retrying.
+
+- **Log:** Pass the returned `food_id`, `measure_id`, `translation_id`, and `grams`
+  to `add_food_entry`. One whole meal uses `grams=1`. For an existing meal,
+  use `reference_serving` from `get_food_details`.
+- **Edit:** Supplying `ingredients` to `update_custom_meal` replaces the entire
+  list. Use the returned IDs because Cronometer may retire the old version.
+- **Delete:** `delete_custom_meal` preserves diary entries by default.
+  `permanent=true` deletes them too.
 
 ### Diary groups
 
@@ -307,6 +354,19 @@ client.add_serving(
 
 # Get today's diary
 diary = client.get_diary()
+
+# Save a meal using (food_id, grams[, measure_id]) tuples (example IDs)
+meal = client.add_custom_meal("Breakfast", [(101, 150), (202, 30, 303)])
+meal = client.update_custom_meal(meal["food_id"], name="Weekday breakfast")
+
+# Log one meal, then retire it while keeping the diary entry
+client.add_serving(
+    food_id=meal["food_id"],
+    measure_id=meal["measure_id"],
+    translation_id=meal["translation_id"],
+    grams=meal["grams"],
+)
+client.delete_custom_meal(meal["food_id"])
 
 # Import a recipe from a free-text ingredient list
 recipe = client.import_recipe("one hot dog\nketchup\nbun")

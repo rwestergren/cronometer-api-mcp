@@ -13,6 +13,7 @@ build
 flows
 *.md
 !README.md
+!src/cronometer_api_mcp/skills/*/SKILL.md
 Procfile
 opencode.json
 server.json
