@@ -1109,14 +1109,18 @@ class CronometerClient:
         A retired food leaves search and My Foods, stays readable by ID, and
         keeps existing diary entries intact.
 
-        Returns {"food_id": int, "name": str, "retired": True}.
+        Returns {"food_id": int, "name": str, "retired": True}, plus
+        replacement_food_id when an active copy of a retired version remains.
         """
         with self._food_lock(food_id):
             food = self._get_custom_food(food_id)
             if not food.get("retired"):
                 self._delete_food(food_id, "custom food", permanent=False)
         logger.info("Retired custom food %r (id=%d)", food.get("name"), food_id)
-        return {"food_id": food_id, "name": food.get("name"), "retired": True}
+        result = {"food_id": food_id, "name": food.get("name"), "retired": True}
+        if food.get("retired") and food.get("duplicateOf"):
+            result["replacement_food_id"] = food["duplicateOf"]
+        return result
 
     def _delete_food(self, food_id: int, kind: str, *, permanent: bool) -> None:
         # Re-saving with retired=True can create an active replacement food.
@@ -1220,7 +1224,8 @@ class CronometerClient:
         grams = units * measure["value"] / measure["amount"], including mL.
         The returned measure_id, translation_id, and grams log one whole meal.
         """
-        if not name.strip():
+        name = name.strip()
+        if not name:
             raise ValueError("name must not be empty")
         if not ingredients:
             raise ValueError("add_custom_meal requires at least one ingredient")
@@ -1274,9 +1279,14 @@ class CronometerClient:
             if not any(item["id"] == food_id for item in self.get_my_foods()["meals"]):
                 raise CronometerError("Missing from the Custom Meals list")
         except Exception as exc:
+            replaced = (
+                f" Meal {previous_id} may now be retired; use food_id {food_id}."
+                if previous_id is not None
+                else ""
+            )
             raise CronometerError(
                 f"Cronometer saved food {food_id} but the custom meal could not be "
-                f"verified. Check My Foods before retrying: {exc}"
+                f"verified.{replaced} Check My Foods before retrying: {exc}"
             ) from exc
         result = {
             "food_id": food_id,
@@ -1298,8 +1308,10 @@ class CronometerClient:
         """Rename or replace meal items. Use the returned IDs for subsequent calls."""
         if name is None and ingredients is None:
             raise ValueError("update_custom_meal needs name or ingredients")
-        if name is not None and not name.strip():
-            raise ValueError("name must not be empty")
+        if name is not None:
+            name = name.strip()
+            if not name:
+                raise ValueError("name must not be empty")
         if ingredients is not None and not ingredients:
             raise ValueError("ingredients must not be empty")
 

@@ -475,7 +475,9 @@ def test_retire_custom_food_skips_upsert_to_avoid_creating_a_copy(tmp_path):
 def test_retire_custom_food_leaves_retired_versions_alone(tmp_path):
     food = custom_food(retired=True, duplicateOf=FOOD_ID + 1)
     client, state = make_cold_client(tmp_path, [food])
-    assert client.retire_custom_food(FOOD_ID)["retired"] is True
+    result = client.retire_custom_food(FOOD_ID)
+    assert result["retired"] is True
+    assert result["replacement_food_id"] == FOOD_ID + 1
     assert state["post"] == 1
 
 

@@ -946,8 +946,9 @@ def search_foods(query: str) -> str:
 def get_food_details(food_id: int) -> str:
     """Get detailed food information including nutrition and serving sizes.
 
-    For named units (including mL), grams = units × measure.grams / measure.quantity.
-    To log a whole meal, reuse its reference_serving when available.
+    Returns the measure_ids add_food_entry needs. For named units (including
+    mL), grams = units × measure.grams / measure.quantity. To log a whole
+    meal, reuse its reference_serving when available.
 
     Args:
         food_id: Food ID from search_foods or get_my_foods.
@@ -1182,13 +1183,7 @@ def delete_custom_food(food_id: int) -> str:
     try:
         client = _get_client()
         result = client.retire_custom_food(food_id)
-        return _ok(
-            {
-                "food_id": result["food_id"],
-                "name": result["name"],
-                "retired": True,
-            }
-        )
+        return _ok(result)
     except Exception as e:
         return _err(e)
 

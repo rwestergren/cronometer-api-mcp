@@ -256,9 +256,21 @@ def test_meal_edit_rejects_unlinked_replacement(tmp_path):
     client, state = make_cold_client(
         tmp_path, [saved_meal(), OK | {"id": FOOD_ID + 1}, saved_meal()]
     )
-    with pytest.raises(CronometerError, match=f"{FOOD_ID + 1}.*Unexpected replacement"):
+    with pytest.raises(
+        CronometerError,
+        match=f"use food_id {FOOD_ID + 1}.*Unexpected replacement",
+    ):
         client.update_custom_meal(FOOD_ID, name="Brunch")
     assert state["post"] == 3
+
+
+def test_meal_names_are_trimmed_before_save_and_readback(tmp_path):
+    client, state = make_cold_client(
+        tmp_path, [{"foods": [APPLE, BANANA]}, OK, saved_meal(), library(saved_meal())]
+    )
+    result = client.add_custom_meal("  Breakfast ", [(5442, 56), (5433, 166)])
+    assert result["name"] == "Breakfast"
+    assert state["payloads"][1]["data"]["name"] == "Breakfast"
 
 
 def test_retired_meal_cannot_be_edited_or_reused_as_current(tmp_path, monkeypatch):
