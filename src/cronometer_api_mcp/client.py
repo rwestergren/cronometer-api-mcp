@@ -90,6 +90,7 @@ NUTRIENT_IDS = {
 # Grams per ounce, matching the value Cronometer's own web client sends for the
 # "oz" measure it attaches to every recipe.
 _OZ_GRAMS = 28.3495231
+_WATER_ID = 255
 
 # Nutrient IDs create_custom_food() already writes via its named macro args
 # (including the derived/negative-ID duplicates it sends alongside them).
@@ -1353,6 +1354,7 @@ class CronometerClient:
         ingredients: list[tuple],
         serving_name: str = "Serving",
         serving_grams: float | None = None,
+        cooked_grams: float | None = None,
         comments: str | None = None,
     ) -> dict:
         """Create a recipe -- a food composed of other foods -- in Cronometer.
@@ -1377,16 +1379,28 @@ class CronometerClient:
                 rendered in Cronometer's UI (amount = grams / measure value);
                 `grams` is always what the nutrient math uses. When omitted,
                 the ingredient's own gram measure is resolved automatically.
-            serving_name: Name of the default serving measure.
+            serving_name: Name of the default serving measure. "full recipe"
+                can only be used for the whole batch.
             serving_grams: Grams in one serving. Defaults to the full batch
                 weight (i.e. one serving = the whole recipe).
+            cooked_grams: Weight of the whole batch after cooking.
+                total_grams stays the raw weight.
             comments: Free-text recipe notes.
 
         Returns {"food_id": int, "total_grams": float, "ingredient_count": int}.
         """
         if not ingredients:
             raise ValueError("create_recipe requires at least one ingredient")
-        ingredient_rows, nutrients, total_grams = self._recipe_ingredients(ingredients)
+        if cooked_grams is not None and (
+            not math.isfinite(cooked_grams) or cooked_grams <= 0
+        ):
+            raise ValueError(
+                f"cooked_grams must be positive and finite, got {cooked_grams}"
+            )
+        ingredient_rows, nutrients, total_grams = self._recipe_ingredients(
+            ingredients, cooked_grams
+        )
+        batch_grams = cooked_grams or total_grams
 
         # The first measure in the array becomes the server-assigned
         # defaultMeasureId, so the serving measure leads.
@@ -1394,7 +1408,7 @@ class CronometerClient:
             {
                 "id": 0,
                 "name": serving_name,
-                "value": total_grams if serving_grams is None else serving_grams,
+                "value": batch_grams if serving_grams is None else serving_grams,
                 "amount": 1.0,
                 "type": "Weight",
             },
@@ -1406,14 +1420,19 @@ class CronometerClient:
                 "amount": 1.0,
                 "type": "Weight",
             },
-            {
-                "id": 0,
-                "name": "full recipe",
-                "value": total_grams,
-                "amount": 1.0,
-                "type": "Weight",
-            },
         ]
+        if serving_name != "full recipe":
+            measures.append(
+                {**measures[0], "name": "full recipe", "value": batch_grams}
+            )
+        elif serving_grams is not None and serving_grams != batch_grams:
+            raise ValueError(
+                'Use a serving_name other than "full recipe" for a partial serving'
+            )
+
+        properties = {"advancedServingSize": "false"}
+        if cooked_grams is not None:
+            properties["cooked_weight"] = str(float(cooked_grams))
 
         food_id = self._create_ingredient_food(
             name,
@@ -1422,6 +1441,7 @@ class CronometerClient:
             meal=False,
             nutrients=nutrients,
             comments=comments,
+            properties=properties,
         )
         logger.info(
             "Created recipe %r (id=%d, %d ingredients, %.1fg batch)",
@@ -1445,6 +1465,7 @@ class CronometerClient:
         meal: bool,
         nutrients: list[dict],
         comments: str | None = None,
+        properties: dict | None = None,
     ) -> int:
         payload = {
             "data": {
@@ -1461,7 +1482,7 @@ class CronometerClient:
                 "measures": measures,
                 "labelType": "AMERICAN_2016",
                 "nutrients": nutrients,
-                "properties": {} if meal else {"advancedServingSize": "false"},
+                "properties": properties or {},
                 "foodTags": [],
             },
             "config": {"call_version": 1},
@@ -1483,6 +1504,7 @@ class CronometerClient:
         name: str | None = None,
         ingredients: list[tuple] | None = None,
         serving_grams: float | None = None,
+        cooked_grams: float | None = None,
         comments: str | None = None,
     ) -> dict:
         """Edit a recipe created with create_recipe (or in the app) in place.
@@ -1491,7 +1513,8 @@ class CronometerClient:
         its id. New ingredients replace the old list, and the nutrient
         profile is recalculated the way create_recipe does it (the server
         stores what it is sent; it doesn't recalculate). The "full recipe"
-        measure follows the new batch weight. The default serving keeps its
+        measure follows the new batch weight, or the cooked weight if the
+        recipe has one, which new ingredients keep. The default serving keeps its
         weight unless serving_grams is given, except when it was the whole
         batch, in which case it stays the whole batch. Existing measures keep
         their ids, so diary entries that logged the recipe stay valid (their
@@ -1506,6 +1529,8 @@ class CronometerClient:
             name: New name.
             ingredients: New ingredient list, in create_recipe's format.
             serving_grams: New weight of the default serving.
+            cooked_grams: Weight of the whole batch after cooking; 0 removes it.
+                total_grams stays the raw weight.
             comments: New recipe notes.
 
         Returns {"food_id", "name", "total_grams", "ingredient_count"}, plus
@@ -1515,15 +1540,23 @@ class CronometerClient:
             name is None
             and ingredients is None
             and serving_grams is None
+            and cooked_grams is None
             and comments is None
         ):
             raise ValueError(
-                "update_recipe needs name, ingredients, serving_grams or comments"
+                "update_recipe needs name, ingredients, serving_grams, "
+                "cooked_grams or comments"
             )
         if name is not None and not name.strip():
             raise ValueError("name must not be empty")
         if serving_grams is not None and serving_grams <= 0:
             raise ValueError(f"serving_grams must be positive, got {serving_grams}")
+        if cooked_grams is not None and (
+            not math.isfinite(cooked_grams) or cooked_grams < 0
+        ):
+            raise ValueError(
+                f"cooked_grams must be finite and non-negative, got {cooked_grams}"
+            )
         if ingredients is not None and not ingredients:
             raise ValueError("ingredients must not be empty")
 
@@ -1537,35 +1570,62 @@ class CronometerClient:
             _require_active_food(food, "Recipe")
 
             measures = food.get("measures") or []
-            if (ingredients is not None or serving_grams is not None) and any(
+            batch_changed = ingredients is not None or cooked_grams is not None
+            if (batch_changed or serving_grams is not None) and any(
                 m.get("type") == "Recipe" for m in measures
             ):
                 raise CronometerError(
-                    f"Recipe {food_id} is serving-based; ingredient and serving-size "
-                    f"updates require a weight-based recipe"
+                    f"Recipe {food_id} is serving-based; ingredient, serving-size "
+                    f"and cooked-weight updates require a weight-based recipe"
                 )
-            full = next((m for m in measures if m.get("name") == "full recipe"), None)
-            old_total = full.get("value") if full else None
+            cooked = cooked_grams
+            if cooked is None and ingredients is not None:
+                cooked = recipe_cooked_grams(food)
+            full_measures = [m for m in measures if m.get("name") == "full recipe"]
+            full = full_measures[0] if full_measures else None
+            old_batch = full.get("value") if full else None
+            if cooked is not None and (
+                len(full_measures) != 1
+                or not isinstance(old_batch, (int, float))
+                or not math.isfinite(old_batch)
+                or old_batch <= 0
+            ):
+                raise CronometerError(
+                    f'Recipe {food_id} needs exactly one "full recipe" measure '
+                    "with a positive weight to edit its cooked weight"
+                )
             default = next(
                 (m for m in measures if m.get("id") == food.get("defaultMeasureId")),
                 None,
             )
+            serving_was_batch = (
+                default is not None
+                and old_batch is not None
+                and default.get("value") == old_batch
+            )
 
             total_grams = sum(i.get("grams") or 0 for i in food["ingredients"])
             if ingredients is not None:
-                rows, nutrients, total_grams = self._recipe_ingredients(ingredients)
+                rows, nutrients, total_grams = self._recipe_ingredients(
+                    ingredients, cooked
+                )
                 food["ingredients"] = rows
                 food["nutrients"] = nutrients
+            elif cooked_grams is not None:
+                self._rescale_recipe(food, old_batch, total_grams, cooked_grams)
+
+            if batch_changed:
+                batch_grams = cooked or total_grams
                 if full is not None:
-                    full["value"] = total_grams
-                if (
-                    default is not None
-                    and default is not full
-                    and serving_grams is None
-                    and old_total is not None
-                    and default.get("value") == old_total
-                ):
-                    default["value"] = total_grams
+                    full["value"] = batch_grams
+                if serving_was_batch and serving_grams is None:
+                    default["value"] = batch_grams
+            if cooked_grams is not None:
+                properties = food["properties"] = food.get("properties") or {}
+                if cooked_grams:
+                    properties["cooked_weight"] = str(float(cooked_grams))
+                else:
+                    properties.pop("cooked_weight", None)
             if serving_grams is not None:
                 if default is None:
                     raise CronometerError(
@@ -1593,6 +1653,29 @@ class CronometerClient:
         if saved_id != food_id:
             result["previous_food_id"] = food_id
         return result
+
+    def _rescale_recipe(
+        self, food: dict, old_batch: float, raw_grams: float, cooked_grams: float
+    ) -> None:
+        """Preserve stored batch totals except water when only the weight changes."""
+        rows = food["ingredients"]
+        foods = self._ingredient_foods([r["foodId"] for r in rows])
+        new_batch = cooked_grams or raw_grams
+        water = _recipe_water(rows, foods, raw_grams, new_batch)
+        for n in food.get("nutrients") or []:
+            if not isinstance(n.get("amount"), (int, float)):
+                continue
+            total = water if n["id"] == _WATER_ID else n["amount"] * old_batch / 100
+            n["amount"] = round(total * 100 / new_batch, 6)
+
+    def _ingredient_foods(self, food_ids: list[int]) -> dict[int, dict]:
+        ids = list(dict.fromkeys(food_ids))
+        foods = self.get_foods(ids)
+        food_by_id = {f.get("id"): f for f in foods if isinstance(f, dict)}
+        missing = [fid for fid in ids if fid not in food_by_id]
+        if missing:
+            raise CronometerError(f"Ingredient food IDs not found: {missing}")
+        return food_by_id
 
     def _resolve_ingredients(
         self, ingredients: list[tuple]
@@ -1624,14 +1707,7 @@ class CronometerClient:
                 )
             parsed.append((int(food_id), float(grams), measure_id))
 
-        # One batch call resolves every ingredient's measures, translation, and
-        # per-100g nutrient profile.
-        foods = self.get_foods(list(dict.fromkeys(fid for fid, _, _ in parsed)))
-        food_by_id = {f.get("id"): f for f in foods if isinstance(f, dict)}
-        missing = [fid for fid, _, _ in parsed if fid not in food_by_id]
-        if missing:
-            raise CronometerError(f"Ingredient food IDs not found: {missing}")
-
+        food_by_id = self._ingredient_foods([fid for fid, _, _ in parsed])
         ingredient_rows: list[dict] = []
         for food_id, grams, measure_id in parsed:
             food = food_by_id[food_id]
@@ -1665,7 +1741,7 @@ class CronometerClient:
         return rows
 
     def _recipe_ingredients(
-        self, ingredients: list[tuple]
+        self, ingredients: list[tuple], cooked_grams: float | None
     ) -> tuple[list[dict], list[dict], float]:
         """Build weight-based recipe rows and aggregate nutrients per 100 g."""
         ingredient_rows, food_by_id = self._resolve_ingredients(ingredients)
@@ -1683,8 +1759,15 @@ class CronometerClient:
                     continue
                 batch_totals[nid] = batch_totals.get(nid, 0.0) + amount * grams / 100.0
 
+        if cooked_grams:
+            water = _recipe_water(
+                ingredient_rows, food_by_id, total_grams, cooked_grams
+            )
+            if _WATER_ID in batch_totals:
+                batch_totals[_WATER_ID] = water
+
         # Cronometer stores recipe nutrients per-100g of the finished batch.
-        scale = 100.0 / total_grams
+        scale = 100.0 / (cooked_grams or total_grams)
         nutrients = [
             {"id": nid, "amount": round(amount * scale, 6)}
             for nid, amount in sorted(batch_totals.items())
@@ -3317,6 +3400,46 @@ class CronometerClient:
 # ======================================================================
 # Helpers
 # ======================================================================
+
+
+def recipe_cooked_grams(food: dict) -> float | None:
+    """The cooked batch weight the app stores on a recipe, if it has one."""
+    try:
+        grams = float((food.get("properties") or {}).get("cooked_weight"))
+    except TypeError, ValueError:
+        return None
+    return grams if math.isfinite(grams) and grams > 0 else None
+
+
+def _recipe_water(
+    rows: list[dict], foods: dict[int, dict], raw_grams: float, batch_grams: float
+) -> float:
+    """Water lost follows weight lost. A heavier batch keeps its raw water."""
+    raw_water = unknown = 0.0
+    for row in rows:
+        grams = row.get("grams") or 0
+        nutrients = foods[row["foodId"]].get("nutrients") or []
+        water = next(
+            (
+                n.get("amount")
+                for n in nutrients
+                if isinstance(n, dict) and n.get("id") == _WATER_ID
+            ),
+            None,
+        )
+        if isinstance(water, (int, float)):
+            raw_water += water * grams / 100
+        else:
+            unknown += grams
+
+    lost = max(0.0, raw_grams - batch_grams)
+    if lost > raw_water + unknown:
+        raise CronometerError(
+            f"cooked_grams {batch_grams:g} is too light: the ingredients weigh "
+            f"{raw_grams:.0f} g and only about {raw_water + unknown:.0f} g of that can "
+            f"cook off as water. Give the weight of the whole batch in grams"
+        )
+    return max(0.0, raw_water - lost)
 
 
 def meal_serving(food: dict) -> dict | None:

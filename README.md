@@ -175,8 +175,8 @@ Clients without Skills support can use the same tools directly.
 | `update_custom_meal` | Rename a saved meal or replace its ingredients and return the current logging IDs |
 | `delete_custom_meal` | Retire a saved meal by default, keeping diary entries. `permanent=true` also deletes its diary history |
 | `delete_recipe` | Delete a recipe or saved meal: retired by default (diary entries are kept), or permanently, which also removes the diary entries that logged it |
-| `add_recipe` | Create a recipe from existing foods referenced by ID and gram weight |
-| `update_recipe` | Edit a recipe in place: name, ingredients and amounts, serving size, or notes; nutrition is recalculated |
+| `add_recipe` | Create a recipe from existing foods referenced by ID and gram weight, optionally with the batch's cooked weight |
+| `update_recipe` | Edit a recipe in place: name, ingredients and amounts, serving size, cooked weight, or notes; nutrition is recalculated |
 | `import_recipe` | Create a recipe from a free-text ingredient list; Cronometer matches each line to a database food and converts the amount to grams |
 | `copy_day` | Copy all entries from the previous day |
 | `mark_day_complete` | Mark a diary day as complete or incomplete |

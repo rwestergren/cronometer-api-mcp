@@ -1013,3 +1013,226 @@ def test_update_recipe_validates_before_any_request(tmp_path, kwargs, message):
     with pytest.raises(ValueError, match=message):
         client.update_recipe(FOOD_ID, **kwargs)
     assert state["payloads"] == []
+
+
+# ---------------------------------------------------------------------------
+# cooked weight
+# ---------------------------------------------------------------------------
+
+WET_APPLE = {**APPLE, "nutrients": [*APPLE["nutrients"], {"id": 255, "amount": 86}]}
+WET_BANANA = {**BANANA, "nutrients": [*BANANA["nutrients"], {"id": 255, "amount": 75}]}
+FOODS = {"foods": [WET_APPLE, WET_BANANA]}
+
+
+def wet_recipe(**overrides) -> dict:
+    """stored_recipe with the nutrients its 200 g of ingredients add up to."""
+    nutrients = [{"id": 208, "amount": 70.5}, {"id": 255, "amount": 80.5}]
+    return stored_recipe(nutrients=nutrients, **overrides)
+
+
+def cooked_recipe() -> dict:
+    food = wet_recipe(properties={"cooked_weight": "150.0"})
+    for measure in food["measures"][:2]:
+        measure["value"] = 150
+    food["nutrients"] = [{"id": 208, "amount": 94}, {"id": 255, "amount": 74}]
+    return food
+
+
+def batch_totals(data: dict) -> dict[int, float]:
+    full = next(m["value"] for m in data["measures"] if m["name"] == "full recipe")
+    return {n["id"]: n["amount"] * full / 100 for n in data["nutrients"]}
+
+
+def test_cooked_weight_is_stored_the_way_the_app_does(tmp_path):
+    client, state = make_cold_client(tmp_path, [wet_recipe(), FOODS, OK])
+
+    client.update_recipe(FOOD_ID, cooked_grams=150)
+
+    data = state["payloads"][2]["data"]
+    assert data["properties"] == {"cooked_weight": "150.0"}
+    values = {m["name"]: m["value"] for m in data["measures"]}
+    assert values == {"Serving": 150, "full recipe": 150, "g": 1}
+    totals = batch_totals(data)
+    assert totals[208] == pytest.approx(141)
+    assert totals[255] == pytest.approx(161 - 50)
+
+
+@pytest.mark.parametrize(
+    ("grams", "full"), [(150, 150), (180, 180), (260, 260), (0, 200)]
+)
+def test_cooked_weight_can_be_changed_and_removed(tmp_path, grams, full):
+    client, state = make_cold_client(tmp_path, [cooked_recipe(), FOODS, OK])
+
+    client.update_recipe(FOOD_ID, cooked_grams=grams)
+
+    data = state["payloads"][2]["data"]
+    assert data["properties"] == ({"cooked_weight": f"{grams}.0"} if grams else {})
+    assert [m["value"] for m in data["measures"][:2]] == [full, full]
+    totals = batch_totals(data)
+    assert totals[208] == pytest.approx(141, abs=1e-4)
+    assert totals[255] == pytest.approx(161 - max(0, 200 - full), abs=1e-4)
+
+
+def test_cooked_weight_keeps_a_partial_serving(tmp_path):
+    food = wet_recipe()
+    food["measures"][0]["value"] = 50
+    client, state = make_cold_client(tmp_path, [food, FOODS, OK])
+
+    client.update_recipe(FOOD_ID, cooked_grams=150)
+
+    assert state["payloads"][2]["data"]["measures"][0]["value"] == 50
+
+
+def test_new_ingredients_keep_the_cooked_weight(tmp_path):
+    client, state = make_cold_client(tmp_path, [cooked_recipe(), FOODS, OK])
+
+    client.update_recipe(FOOD_ID, ingredients=[(5442, 200), (5433, 100)])
+
+    assert len(state["payloads"]) == 3
+    data = state["payloads"][2]["data"]
+    assert data["properties"] == {"cooked_weight": "150.0"}
+    assert [m["value"] for m in data["measures"][:2]] == [150, 150]
+    totals = batch_totals(data)
+    assert totals[208] == pytest.approx(52 * 2 + 89, abs=1e-4)
+    assert totals[255] == pytest.approx(86 * 2 + 75 - 150, abs=1e-4)
+
+
+@pytest.mark.parametrize(("cooked", "batch"), [(None, 150), (80, 80)])
+def test_partial_serving_equal_to_new_raw_weight_stays_partial(tmp_path, cooked, batch):
+    food = cooked_recipe()
+    food["measures"][0]["value"] = 100
+    client, state = make_cold_client(tmp_path, [food, FOODS, OK])
+
+    client.update_recipe(FOOD_ID, ingredients=[(5442, 100)], cooked_grams=cooked)
+
+    data = state["payloads"][-1]["data"]
+    assert [m["value"] for m in data["measures"][:2]] == [100, batch]
+    assert batch_totals(data)[208] == pytest.approx(52)
+
+
+@pytest.mark.parametrize("duplicate", [False, True], ids=["missing", "duplicate"])
+def test_cooked_weight_requires_one_full_recipe_measure(tmp_path, duplicate):
+    food = cooked_recipe()
+    if duplicate:
+        food["measures"][0].update(name="full recipe", value=50)
+    else:
+        food["measures"].pop(1)
+    client, state = make_cold_client(tmp_path, [food, FOODS, OK])
+
+    with pytest.raises(CronometerError, match="full recipe"):
+        client.update_recipe(FOOD_ID, cooked_grams=150)
+
+    assert len(state["payloads"]) == 1
+
+
+@pytest.mark.parametrize("grams", [30, 0])
+def test_cooked_weight_refuses_incomplete_ingredient_lookup(tmp_path, grams):
+    client, state = make_cold_client(
+        tmp_path, [cooked_recipe(), {"foods": [WET_APPLE]}, OK]
+    )
+
+    with pytest.raises(CronometerError, match="5433"):
+        client.update_recipe(FOOD_ID, cooked_grams=grams)
+
+    assert len(state["payloads"]) == 2
+
+
+def test_too_light_a_cooked_weight_saves_nothing(tmp_path):
+    client, state = make_cold_client(tmp_path, [wet_recipe(), FOODS, OK])
+
+    with pytest.raises(CronometerError, match="too light"):
+        client.update_recipe(FOOD_ID, cooked_grams=30)
+
+    assert len(state["payloads"]) == 2  # get_food and get_foods only
+
+
+def test_ingredients_without_water_data_do_not_block_a_cooked_weight(tmp_path):
+    client, state = make_cold_client(
+        tmp_path, [wet_recipe(), {"foods": [APPLE, BANANA]}, OK]
+    )
+
+    client.update_recipe(FOOD_ID, cooked_grams=30)
+
+    assert batch_totals(state["payloads"][2]["data"])[255] == 0
+
+
+def test_cooked_weight_needs_a_weight_based_recipe(tmp_path):
+    food = wet_recipe()
+    food["measures"][0]["type"] = "Recipe"
+    client, state = make_cold_client(tmp_path, [food, OK])
+
+    with pytest.raises(CronometerError, match="weight-based"):
+        client.update_recipe(FOOD_ID, cooked_grams=150)
+
+    assert len(state["payloads"]) == 1
+
+
+@pytest.mark.parametrize("grams", [-1, float("inf"), float("nan")])
+def test_invalid_cooked_weight_is_rejected_before_any_request(tmp_path, grams):
+    client, state = make_cold_client(tmp_path, [])
+    with pytest.raises(ValueError, match="cooked_grams"):
+        client.update_recipe(FOOD_ID, cooked_grams=grams)
+    with pytest.raises(ValueError, match="cooked_grams"):
+        client.create_recipe("Soup", ingredients=[(5442, 100)], cooked_grams=grams)
+    assert not state["payloads"]
+
+
+def test_create_recipe_rejects_zero_cooked_weight(tmp_path):
+    client, state = make_cold_client(tmp_path, [])
+    with pytest.raises(ValueError, match="cooked_grams"):
+        client.create_recipe("Soup", ingredients=[(5442, 100)], cooked_grams=0)
+    assert not state["payloads"]
+
+
+@pytest.mark.parametrize(("serving_grams", "serving"), [(None, 150), (50, 50)])
+def test_create_recipe_with_a_cooked_weight(tmp_path, serving_grams, serving):
+    client, state = make_cold_client(tmp_path, [FOODS, OK])
+
+    result = client.create_recipe(
+        "Compote",
+        ingredients=[(5442, 100), (5433, 100)],
+        serving_grams=serving_grams,
+        cooked_grams=150,
+    )
+
+    assert len(state["payloads"]) == 2
+    data = state["payloads"][1]["data"]
+    assert data["properties"] == {
+        "advancedServingSize": "false",
+        "cooked_weight": "150.0",
+    }
+    values = {m["name"]: m["value"] for m in data["measures"]}
+    assert (values["Serving"], values["full recipe"]) == (serving, 150)
+    assert batch_totals(data)[208] == pytest.approx(141, abs=1e-4)
+    assert result["total_grams"] == 200
+
+
+def test_create_recipe_can_use_full_recipe_as_default(tmp_path):
+    client, state = make_cold_client(tmp_path, [FOODS, OK])
+
+    client.create_recipe(
+        "Compote",
+        ingredients=[(5442, 100), (5433, 100)],
+        serving_name="full recipe",
+        cooked_grams=150,
+    )
+
+    data = state["payloads"][-1]["data"]
+    assert data["measures"][0]["name"] == "full recipe"
+    assert [m["value"] for m in data["measures"] if m["name"] == "full recipe"] == [150]
+    assert batch_totals(data)[208] == pytest.approx(141)
+
+
+def test_create_recipe_refuses_partial_serving_named_full_recipe(tmp_path):
+    client, state = make_cold_client(tmp_path, [FOODS, OK])
+
+    with pytest.raises(ValueError, match="full recipe"):
+        client.create_recipe(
+            "Compote",
+            ingredients=[(5442, 100), (5433, 100)],
+            serving_name="full recipe",
+            serving_grams=50,
+            cooked_grams=150,
+        )
+
+    assert all("data" not in payload for payload in state["payloads"])

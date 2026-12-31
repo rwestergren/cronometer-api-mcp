@@ -18,7 +18,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .client import CronometerClient, meal_serving
+from .client import CronometerClient, meal_serving, recipe_cooked_grams
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -984,6 +984,8 @@ def get_food_details(food_id: int) -> str:
                 result["replacement_food_id"] = data["duplicateOf"]
         if data.get("ingredients"):
             result["meal"] = bool(data.get("meal"))
+            if (cooked := recipe_cooked_grams(data)) is not None:
+                result["cooked_grams"] = cooked
             if result["meal"] and not data.get("retired"):
                 result["reference_serving"] = meal_serving(data)
             result["ingredients"] = [
@@ -1273,6 +1275,7 @@ def add_recipe(
     ingredients: list[dict],
     serving_name: str = "Serving",
     serving_grams: float | None = None,
+    cooked_grams: float | None = None,
     comments: str | None = None,
 ) -> str:
     """Create a weight-based recipe with batch portions or recipe notes.
@@ -1286,8 +1289,11 @@ def add_recipe(
             ingredient. An optional "measure_id" overrides the unit shown in
             Cronometer's UI; "grams" always drives the nutrition math.
         serving_name: Name of the default serving measure (default "Serving").
+            Reserve "full recipe" for a serving equal to the whole batch.
         serving_grams: Grams in one serving. Defaults to the full batch weight
             (one serving = the whole recipe).
+        cooked_grams: Weight of the whole batch after cooking. Nutrition then
+            applies to the cooked food, so portions are logged by cooked weight.
         comments: Free-text recipe notes.
     """
     try:
@@ -1298,6 +1304,7 @@ def add_recipe(
             ingredients=parsed,
             serving_name=serving_name,
             serving_grams=serving_grams,
+            cooked_grams=cooked_grams,
             comments=comments,
         )
 
@@ -1323,10 +1330,12 @@ def update_recipe(
     name: str | None = None,
     ingredients: list[dict] | None = None,
     serving_grams: float | None = None,
+    cooked_grams: float | None = None,
     comments: str | None = None,
 ) -> str:
     """Edit a recipe you created: rename it, change its ingredients or
-    amounts, resize its default serving, or change its notes.
+    amounts, resize its default serving, set its cooked weight, or change
+    its notes.
 
     Pass only what should change. A new ingredient list replaces the whole
     old one (use get_food_details to read the current ingredients first), and
@@ -1335,8 +1344,9 @@ def update_recipe(
     app. Saved meals cannot be edited with this tool. Use the returned food_id
     afterward: Cronometer may save the edit under a new ID.
 
-    Ingredient and serving-size edits require a weight-based recipe;
-    serving-based recipes only support name and notes edits. If the default
+    Ingredient, serving-size and cooked-weight edits require a weight-based recipe;
+    serving-based recipes only support name and notes edits. Cooked weight
+    requires exactly one "full recipe" measure. If the default
     serving is "full recipe", set a separate default serving in Cronometer
     before resizing it independently of the batch.
 
@@ -1347,6 +1357,10 @@ def update_recipe(
             with an optional "measure_id", as for add_recipe.
         serving_grams: New weight of the default serving in grams. If omitted
             and the serving was the whole batch, it follows the new batch.
+        cooked_grams: Weight of the whole batch after cooking, e.g. 1900 for
+            "it came out to 1,900 g". Nutrition then applies to the cooked
+            food, so portions are logged by cooked weight. 0 removes it. New
+            ingredients keep the current cooked weight unless this is given.
         comments: New free-text recipe notes.
     """
     try:
@@ -1357,6 +1371,7 @@ def update_recipe(
             name=name,
             ingredients=parsed,
             serving_grams=serving_grams,
+            cooked_grams=cooked_grams,
             comments=comments,
         )
         return _ok(result)
