@@ -1288,6 +1288,7 @@ def add_recipe(
             ingredient. An optional "measure_id" overrides the unit shown in
             Cronometer's UI; "grams" always drives the nutrition math.
         serving_name: Name of the default serving measure (default "Serving").
+            Reserve "full recipe" for a serving equal to the whole batch.
         serving_grams: Grams in one serving. Defaults to the full batch weight
             (one serving = the whole recipe).
         cooked_grams: Weight of the whole batch after cooking. Nutrition then
@@ -1342,7 +1343,8 @@ def update_recipe(
     app. Saved meals cannot be edited with this tool.
 
     Ingredient, serving-size and cooked-weight edits require a weight-based recipe;
-    serving-based recipes only support name and notes edits. If the default
+    serving-based recipes only support name and notes edits. Cooked weight
+    requires exactly one "full recipe" measure. If the default
     serving is "full recipe", set a separate default serving in Cronometer
     before resizing it independently of the batch.
 
