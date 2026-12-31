@@ -445,6 +445,50 @@ def test_update_custom_food_refuses_recipes(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("tool", "make_food"),
+    [("update_custom_food", custom_food), ("update_recipe", recipe)],
+)
+@pytest.mark.parametrize("replacement", [None, FOOD_ID + 1])
+def test_edit_refuses_retired_version(tmp_path, tool, make_food, replacement):
+    retired = make_food(retired=True, duplicateOf=replacement)
+    client, state = make_cold_client(tmp_path, [retired])
+
+    with pytest.raises(CronometerError, match="is retired"):
+        getattr(client, tool)(FOOD_ID, name="Renamed")
+
+    assert state["post"] == 1
+
+
+@pytest.mark.parametrize(
+    ("tool", "make_food"),
+    [("update_custom_food", custom_food), ("update_recipe", recipe)],
+)
+def test_edit_readback_timeout_preserves_saved_id(
+    tmp_path, monkeypatch, tool, make_food
+):
+    from cronometer_api_mcp import server
+
+    saved_id = FOOD_ID + 1
+    client, state = make_cold_client(tmp_path, [make_food(), OK | {"id": saved_id}])
+    real_post = client._http.post
+
+    def post(endpoint, json=None):
+        if endpoint == "/api/v2/get_food" and state["post"]:
+            raise httpx.ReadTimeout("Verification timed out")
+        return real_post(endpoint, json=json)
+
+    monkeypatch.setattr(client._http, "post", post)
+    monkeypatch.setattr(server, "_client", client)
+
+    result = json.loads(getattr(server, tool)(FOOD_ID, name="Renamed"))
+
+    assert result["status"] == "error"
+    assert f"saved food {saved_id}" in result["message"]
+    assert "Check My Foods before retrying" in result["message"]
+    assert sum("data" in body for body in state["payloads"]) == 1
+
+
+@pytest.mark.parametrize(
     "old_version",
     [{}, {"retired": True}, {"retired": True, "duplicateOf": FOOD_ID + 2}],
 )
@@ -460,7 +504,9 @@ def test_update_custom_food_raises_on_unexplained_new_id(tmp_path, old_version):
         ],
     )
 
-    with pytest.raises(CronometerError, match="Unexpected ID"):
+    with pytest.raises(
+        CronometerError, match=f"Unexpected ID {FOOD_ID + 1}.*before retrying"
+    ):
         client.update_custom_food(FOOD_ID, name="Renamed")
 
 

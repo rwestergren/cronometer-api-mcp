@@ -908,10 +908,17 @@ class CronometerClient:
         if type(saved_id) is not int or saved_id <= 0:
             raise CronometerError(f"Failed to save custom food {data['id']}: {resp}")
         if saved_id != data["id"] and data.get("meal") is not True:
-            old = self.get_food(data["id"])
+            try:
+                old = self.get_food(data["id"])
+            except Exception as exc:
+                raise CronometerError(
+                    f"Cronometer saved food {saved_id} but could not verify that it "
+                    f"replaces food {data['id']}. Check My Foods before retrying: {exc}"
+                ) from exc
             if not old.get("retired") or old.get("duplicateOf") != saved_id:
                 raise CronometerError(
-                    f"Unexpected ID after saving custom food {data['id']}: {resp}"
+                    f"Unexpected ID {saved_id} after saving custom food {data['id']}. "
+                    "Check My Foods before retrying."
                 )
         return resp
 
@@ -1035,6 +1042,7 @@ class CronometerClient:
 
         with self._food_lock(food_id):
             food = self._get_custom_food(food_id)
+            _require_active_food(food, "Food")
 
             if barcodes is not None:
                 food["barcodes"] = barcodes
@@ -1324,10 +1332,7 @@ class CronometerClient:
 
         with self._food_lock(food_id):
             food = self._get_recipe_or_meal(food_id, meal_only=True)
-            if food.get("retired"):
-                raise CronometerError(
-                    f"Meal {food_id} is retired; check get_my_foods for the current ID"
-                )
+            _require_active_food(food, "Meal")
             if ingredients is not None:
                 food["ingredients"] = self._meal_ingredients(ingredients, food_id)
                 food["nutrients"] = []
@@ -1529,6 +1534,7 @@ class CronometerClient:
                     f"Food {food_id} ({food.get('name')!r}) is a saved meal; "
                     "use update_custom_meal"
                 )
+            _require_active_food(food, "Recipe")
 
             measures = food.get("measures") or []
             if (ingredients is not None or serving_grams is not None) and any(
@@ -3331,6 +3337,13 @@ def meal_serving(food: dict) -> dict | None:
                 "grams": 1.0,
             }
     return None
+
+
+def _require_active_food(food: dict, kind: str) -> None:
+    if food.get("retired"):
+        raise CronometerError(
+            f"{kind} {food['id']} is retired; check get_my_foods for the current ID"
+        )
 
 
 def _rename_food(food: dict, name: str) -> None:
