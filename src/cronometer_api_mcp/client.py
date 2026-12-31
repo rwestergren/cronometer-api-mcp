@@ -895,20 +895,31 @@ class CronometerClient:
     def _save_custom_food(self, food: dict) -> dict:
         """Re-send a full food object to /api/v2/add_food, which upserts.
 
-        Meal edits can return a replacement ID; update_custom_meal verifies
-        the link. Drop FOOD_CHANGED sync messages from get_food responses.
+        Edits can return a replacement ID, with the old version retired and
+        pointing at it. update_custom_meal verifies that link for meals; it is
+        checked here for foods and recipes. Drop FOOD_CHANGED sync messages
+        from get_food responses.
         """
         data = copy.deepcopy(food)
         data.pop("messages", None)
         payload = {"data": data, "config": {"call_version": 1}}
         resp = self._request("/api/v2/add_food", payload)
         saved_id = resp.get("id")
-        if (
-            type(saved_id) is not int
-            or saved_id <= 0
-            or (saved_id != data["id"] and data.get("meal") is not True)
-        ):
+        if type(saved_id) is not int or saved_id <= 0:
             raise CronometerError(f"Failed to save custom food {data['id']}: {resp}")
+        if saved_id != data["id"] and data.get("meal") is not True:
+            try:
+                old = self.get_food(data["id"])
+            except Exception as exc:
+                raise CronometerError(
+                    f"Cronometer saved food {saved_id} but could not verify that it "
+                    f"replaces food {data['id']}. Check My Foods before retrying: {exc}"
+                ) from exc
+            if not old.get("retired") or old.get("duplicateOf") != saved_id:
+                raise CronometerError(
+                    f"Unexpected ID {saved_id} after saving custom food {data['id']}. "
+                    "Check My Foods before retrying."
+                )
         return resp
 
     def _food_lock(self, food_id: int) -> threading.Lock:
@@ -1031,6 +1042,7 @@ class CronometerClient:
 
         with self._food_lock(food_id):
             food = self._get_custom_food(food_id)
+            _require_active_food(food, "Food")
 
             if barcodes is not None:
                 food["barcodes"] = barcodes
@@ -1099,9 +1111,12 @@ class CronometerClient:
                 fiber = by_id.get(NUTRIENT_IDS["fiber"], {}).get("amount", 0)
                 set_amount(NUTRIENT_IDS["net_carbs"], round(max(0, carbs - fiber), 2))
 
-            self._save_custom_food(food)
-        logger.info("Updated custom food %r (id=%d)", food["name"], food_id)
-        return {"food_id": food_id, "name": food["name"]}
+            saved_id = self._save_custom_food(food)["id"]
+        logger.info("Updated custom food %r (id=%d)", food["name"], saved_id)
+        result = {"food_id": saved_id, "name": food["name"]}
+        if saved_id != food_id:
+            result["previous_food_id"] = food_id
+        return result
 
     def retire_custom_food(self, food_id: int) -> dict:
         """Retire (soft-delete) a user-created custom food.
@@ -1317,10 +1332,7 @@ class CronometerClient:
 
         with self._food_lock(food_id):
             food = self._get_recipe_or_meal(food_id, meal_only=True)
-            if food.get("retired"):
-                raise CronometerError(
-                    f"Meal {food_id} is retired; check get_my_foods for the current ID"
-                )
+            _require_active_food(food, "Meal")
             if ingredients is not None:
                 food["ingredients"] = self._meal_ingredients(ingredients, food_id)
                 food["nutrients"] = []
@@ -1496,7 +1508,8 @@ class CronometerClient:
             serving_grams: New weight of the default serving.
             comments: New recipe notes.
 
-        Returns {"food_id", "name", "total_grams", "ingredient_count"}.
+        Returns {"food_id", "name", "total_grams", "ingredient_count"}, plus
+        "previous_food_id" when Cronometer saved the edit under a new ID.
         """
         if (
             name is None
@@ -1521,6 +1534,7 @@ class CronometerClient:
                     f"Food {food_id} ({food.get('name')!r}) is a saved meal; "
                     "use update_custom_meal"
                 )
+            _require_active_food(food, "Recipe")
 
             measures = food.get("measures") or []
             if (ingredients is not None or serving_grams is not None) and any(
@@ -1568,14 +1582,17 @@ class CronometerClient:
             if comments is not None:
                 food["comments"] = comments
 
-            self._save_custom_food(food)
-        logger.info("Updated recipe %r (id=%d)", food["name"], food_id)
-        return {
-            "food_id": food_id,
+            saved_id = self._save_custom_food(food)["id"]
+        logger.info("Updated recipe %r (id=%d)", food["name"], saved_id)
+        result = {
+            "food_id": saved_id,
             "name": food["name"],
             "total_grams": total_grams,
             "ingredient_count": len(food["ingredients"]),
         }
+        if saved_id != food_id:
+            result["previous_food_id"] = food_id
+        return result
 
     def _resolve_ingredients(
         self, ingredients: list[tuple]
@@ -3320,6 +3337,13 @@ def meal_serving(food: dict) -> dict | None:
                 "grams": 1.0,
             }
     return None
+
+
+def _require_active_food(food: dict, kind: str) -> None:
+    if food.get("retired"):
+        raise CronometerError(
+            f"{kind} {food['id']} is retired; check get_my_foods for the current ID"
+        )
 
 
 def _rename_food(food: dict, name: str) -> None:

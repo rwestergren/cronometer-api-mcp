@@ -1109,6 +1109,7 @@ def update_custom_food(
     value. Find the food_id with search_foods (source "Custom") or
     get_food_details. Diary entries that already use the food pick up the
     new values. Use update_recipe or update_custom_meal for items with ingredients.
+    Use the returned food_id afterward: Cronometer may save the edit under a new ID.
 
     Nutrient amounts are per serving: the food's default serving, or
     serving_grams when you pass it. To change the serving weight without
@@ -1164,7 +1165,7 @@ def update_custom_food(
             serving_quantity=serving_quantity,
             barcodes=barcodes,
         )
-        return _ok({"food_id": result["food_id"], "name": result["name"]})
+        return _ok(result)
     except Exception as e:
         return _err(e)
 
@@ -1331,7 +1332,8 @@ def update_recipe(
     old one (use get_food_details to read the current ingredients first), and
     the nutrition is recalculated from it. Diary entries that already logged
     the recipe keep pointing at it and follow the new nutrition, as in the
-    app. Saved meals cannot be edited with this tool.
+    app. Saved meals cannot be edited with this tool. Use the returned food_id
+    afterward: Cronometer may save the edit under a new ID.
 
     Ingredient and serving-size edits require a weight-based recipe;
     serving-based recipes only support name and notes edits. If the default
