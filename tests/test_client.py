@@ -246,7 +246,7 @@ SAMPLE_FOODS = [
             {"id": 30, "name": "serving", "value": 1, "amount": 1, "type": "Recipe"},
             {"id": 31, "name": "g", "value": 233.4, "amount": 1, "type": "Recipe"},
         ],
-        # stored per one reference serving (not per-100g)
+        # Batch totals for a one-serving recipe.
         "nutrients": [{"id": 208, "amount": 708.538}, {"id": 203, "amount": 56.03}],
     },
 ]
@@ -300,8 +300,7 @@ def test_enrich_diary_merges_names_measures_and_scaled_nutrients(tmp_path):
         "grams": None,
     }
     assert recipe["servings"] == 1.1
-    # Recipe measure: nutrients are per-serving and "grams" is a serving count,
-    # so 708.538 kcal/serving * 1.1 servings -> 779.39 (not grams/100)
+    # The selected measure has one serving per batch.
     energy = next(n for n in recipe["nutrients"] if n["id"] == 208)
     assert energy["amount"] == 779.3918
     protein = next(n for n in recipe["nutrients"] if n["id"] == 203)

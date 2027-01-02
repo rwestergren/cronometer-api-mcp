@@ -218,11 +218,14 @@ def get_food_log(
     serving_size defines one portion: quantity units weighing grams in total.
     servings is how many of those portions were consumed. For example,
     serving_size={quantity: 2, unit: "cookies", grams: 30} with servings=1
-    means two cookies eaten; servings=0.5 means one cookie eaten. The size
-    uses the entry's selected measure, or the food's default as a fallback.
-    For serving-based recipes, serving_size.grams is null because the API
-    uses reference-serving counts instead of gram weights. An invalid
+    means two cookies eaten; servings=0.5 means one cookie eaten. An invalid
     serving_size.quantity is reported as null.
+
+    For serving-based recipes, serving_size.grams is null and the servings
+    field counts selected units (e.g. 1 for one Serving or 50 for 50 g via
+    the g measure). If the selected measure is unavailable, serving size,
+    count, and per-entry nutrients are omitted for these recipes. Other foods
+    fall back to their default measure.
 
     Every diary entry carries diary_group: {group, name}, the meal slot it sits
     in (e.g. {"group": 4, "name": "Dinner"}). Group names are customizable per
@@ -270,7 +273,7 @@ def get_food_log(
                 time, order (raw), diary_group ({group, name}, as above),
                 kcal, protein_g, carbs_g, fat_g, sodium_mg. Notes also carry
                 their text. grams is passed through as-is (null stays null;
-                for serving-based recipes it is a serving count). Values that
+                for serving-based recipes it counts selected units). Values that
                 cannot be derived are null. energy_summary and
                 nutrition_summary are unchanged. Applies to each day.
         food_id: Only entries for this Cronometer food ID (non-food entries
@@ -415,13 +418,18 @@ def _food_log_for_day(
 def add_food_entry(
     food_id: int,
     measure_id: int,
-    grams: float,
+    grams: float | None = None,
     date: str | None = None,
     translation_id: int = 0,
     diary_group: str = "auto",
     time: str | None = None,
+    measure_unit_count: Annotated[float, Field(gt=0, strict=True)] | None = None,
 ) -> str:
     """Add a food entry to the Cronometer diary.
+
+    Supply exactly one of grams or measure_unit_count. For a weight-based
+    recipe with a 50 g Serving, use measure_unit_count=1 or grams=50 to log
+    one serving. With that same measure_id, grams=1 logs one gram.
 
     For saved meals and remembered foods, reuse food_id and reference_serving's
     measure_id, translation_id, and grams from get_food_details, get_recent_foods,
@@ -432,8 +440,12 @@ def add_food_entry(
         food_id: Numeric food ID from search, My Foods, or a newly saved item.
         measure_id: Measure/unit ID from food details or reference_serving.
         grams: API amount: weight in grams, scaled measure value for Volume or
-               Atomic, or a reference-serving count for Recipe measures.
+               Atomic, or selected unit count for Recipe measures.
                Reuse a remembered serving's value unchanged to repeat its amount.
+        measure_unit_count: Number of units named by measure_id, including
+               fractions (e.g. 0.5 servings or 3 cookies). Looks up the measure
+               and converts the count automatically. For Recipe measures,
+               select one with quantity 1 in get_food_details.
         date: Date to log as YYYY-MM-DD (defaults to today).
         translation_id: Translation ID from search results (usually 0).
         diary_group: Meal slot: "auto" (default, picks by time of day) or the
@@ -446,10 +458,16 @@ def add_food_entry(
               picks the meal slot, so logging lunch late still lands in lunch.
     """
     try:
+        if (grams is None) == (measure_unit_count is None):
+            raise ValueError("Supply exactly one of grams or measure_unit_count.")
         client = _get_client()
         group = client.resolve_diary_group(diary_group)
         day = _parse_date(date)
         at = _parse_time(time)
+        if measure_unit_count is not None:
+            grams = client.serving_amount_for_units(
+                food_id, measure_id, measure_unit_count
+            )
         result = client.add_serving(
             food_id=food_id,
             measure_id=measure_id,
@@ -827,7 +845,7 @@ def get_recent_foods(
     Each food has recent_count (a ranking counter, not an exact use total)
     and reference_serving. Its IDs and grams can be reused with add_food_entry;
     the reference is not necessarily the latest existing or most common entry.
-    Recipe measures use reference-serving counts in grams, not gram weights.
+    For Recipe measures, grams counts units of the selected measure.
     measure contains the selected measure's name/type/quantity and native value;
     null means unresolved: use get_food_details. Resolve diary_group_number to
     an enabled name with get_diary_groups when reusing the meal slot.
@@ -858,7 +876,7 @@ def get_frequent_foods(
 
     Each food includes reference_serving's IDs, grams, selected measure, date,
     time, and diary_group_number. Reuse the IDs and grams with add_food_entry;
-    Recipe measures use reference-serving counts in grams, not gram weights.
+    for Recipe measures, grams counts units of the selected measure.
     References may be stale and are not computed usual amounts. A null measure
     needs get_food_details; use get_diary_groups to resolve a meal group name.
 
@@ -946,9 +964,12 @@ def search_foods(query: str) -> str:
 def get_food_details(food_id: int) -> str:
     """Get detailed food information including nutrition and serving sizes.
 
-    Returns the measure_ids add_food_entry needs. For named units (including
-    mL), grams = units × measure.grams / measure.quantity. To log a whole
-    meal, reuse its reference_serving when available.
+    Pass a measure_id and measure_unit_count to add_food_entry to log named
+    units (including mL). For Weight, Atomic, and Volume, measure.grams covers
+    measure.quantity units and nutrients are per 100 g. For Recipe measures,
+    measure.grams gives units per batch and nutrients are for the whole batch.
+    Use measure_unit_count only with quantity 1 for Recipe measures.
+    To log a whole meal, reuse its reference_serving when available.
 
     Args:
         food_id: Food ID from search_foods or get_my_foods.

@@ -165,7 +165,7 @@ Clients without Skills support can use the same tools directly.
 | Tool | Description |
 |------|-------------|
 | `get_diary_groups` | The account's diary groups (meal slots) and their names, for interpreting the group in each entry's `order` |
-| `add_food_entry` | Log a food serving to the diary, optionally at a given time of day |
+| `add_food_entry` | Log a food using either `grams` or `measure_unit_count`, optionally at a given time of day. For a 50 g weight-based Serving, `measure_unit_count=1` and `grams=50` log the same amount |
 | `update_food_entry` | Change a logged entry's amount or measure, or move it to another diary group |
 | `remove_food_entry` | Remove one or more diary entries: foods, exercises, notes or biometrics |
 | `add_custom_food` | Create a custom food with specified nutrition and optional barcodes |
