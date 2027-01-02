@@ -31,7 +31,9 @@ what one diary entry represents:
   `serving_grams=100`. Logging 100 g counts a quarter of each ingredient.
 
 For meals and recipes, reuse each ingredient's `food_id`, `grams`, and optional
-`measure_id`. Prefer existing foods. Create a Custom Food when no suitable
+`measure_id`. For Weight, Atomic, or Volume ingredients, convert named units
+using `grams = units × measure.grams / measure.quantity`. Ask if unclear.
+Prefer existing foods. Create a Custom Food when no suitable
 match exists or the available nutrition is inaccurate or incomplete.
 `import_recipe` auto-saves; review matches and omissions before logging.
 
@@ -42,12 +44,15 @@ list replaces all items. Use returned IDs; meal edits can change them.
 
 - Reuse `food_id` and `reference_serving` (`measure_id`, `translation_id`,
   and `grams`) or check that food's `get_food_details`.
-- Use weighed grams directly. For named units (including mL),
-  `grams = units × measure.grams / measure.quantity`. Two cookies weigh 30 g →
-  three weigh 45 g. Ask if unclear.
-- Check the measure type. `add_recipe` creates weight-based recipes: log
-  100 g of chicken salad as `grams=100`. A saved meal's `Recipe` measure
-  counts servings: `grams=1` for the whole meal or `0.5` for half.
+- For `add_food_entry`, pass exactly one of `grams` or `measure_unit_count`.
+  Select the matching `measure_id` and count individual units: three cookies
+  use `measure_unit_count=3` even when the label lists two cookies per serving.
+- `add_recipe` creates weight-based recipes. For a 50 g Serving, use
+  `measure_unit_count=1` or `grams=50`. Half a serving is `measure_unit_count=0.5`.
+- For `Recipe` measures, `measure.grams` gives units per batch. To use
+  `measure_unit_count`, choose a measure with `quantity=1`: `Serving` to count
+  servings, `g` to count grams, or `full recipe` to count batches. Use
+  `measure_unit_count=0.5` for half a saved meal's `full recipe`.
 
 ## Log once
 

@@ -742,7 +742,8 @@ class CronometerClient:
         Mirrors get_food but resolves a list of IDs at once, which is how the
         Cronometer app resolves an entire day's diary. Returns a list of food
         objects, each with keys: id, name, source, measures, defaultMeasureId,
-        nutrients, etc. Nutrient amounts are stored per-100g.
+        nutrients, etc. Nutrients are per batch for Recipe measures and per
+        100 g otherwise.
 
         Returns an empty list if food_ids is empty.
         """
@@ -1367,9 +1368,8 @@ class CronometerClient:
         This creates a *weight-based* recipe: measures are type "Weight" and
         nutrients are stored per-100g, matching create_custom_food's convention.
         (Cronometer's other mode, "serving-based", uses type "Recipe" measures
-        and stores nutrients per full batch, which makes the diary's `grams`
-        field a serving count instead of real grams -- see
-        enrich_diary_servings. Weight-based avoids that quirk entirely.)
+        and stores nutrients per full batch. The diary's `grams` field then
+        counts units of the selected measure -- see enrich_diary_servings.)
 
         Args:
             name: Recipe name.
@@ -1961,6 +1961,41 @@ class CronometerClient:
     # Diary: add serving
     # ------------------------------------------------------------------
 
+    def serving_amount_for_units(
+        self, food_id: int, measure_id: int, measure_unit_count: float
+    ) -> float:
+        """Convert a count of the selected unit to the API's `grams` field."""
+        if not _positive_finite(measure_unit_count):
+            raise ValueError("measure_unit_count must be positive and finite")
+
+        food = self.get_food(food_id)
+        measure = next(
+            (m for m in food.get("measures") or [] if m.get("id") == measure_id), None
+        )
+        if food.get("id") != food_id or measure is None:
+            raise ValueError(
+                f"Unknown measure_id {measure_id} for food {food_id}. "
+                "Check get_food_details for available measures."
+            )
+
+        value = measure.get("value")
+        quantity = measure.get("amount", 1)
+        if not _positive_finite(value) or not _positive_finite(quantity):
+            raise ValueError(f"Invalid value or quantity for measure_id {measure_id}")
+        if measure.get("type") == "Recipe":
+            if quantity != 1:
+                raise ValueError(
+                    "measure_unit_count requires a Recipe measure with quantity 1. "
+                    "Check get_food_details for another measure."
+                )
+            return measure_unit_count
+        if measure.get("type") not in ("Weight", "Atomic", "Volume"):
+            raise ValueError(f"Unsupported measure type for measure_id {measure_id}")
+        grams = measure_unit_count * value / quantity
+        if not _positive_finite(grams):
+            raise ValueError("Converted grams must be positive and finite")
+        return grams
+
     def add_serving(
         self,
         food_id: int,
@@ -1980,7 +2015,7 @@ class CronometerClient:
                         0 is only valid for user-created custom foods; database-sourced
                         foods (CRDB/NCCDB/FDC) require a real measure ID.
             grams: API amount: grams for weight, scaled measure value for Volume
-                or Atomic units, or a reference-serving count for Recipe measures.
+                or Atomic units, or selected unit count for Recipe measures.
             translation_id: Translation ID (from search results, usually 0).
             day: Date to log to. Defaults to today.
             diary_group: Group number from get_diary_groups, including 0.
@@ -2586,14 +2621,13 @@ class CronometerClient:
 
           - name, source, category: from the food object
           - serving_size: {measure_id, quantity, unit, grams} defining one
-            portion in the entry's measureId (falls back to defaultMeasureId).
-            Recipe measures have null grams: their value is a reference-serving
-            count, not a gram weight.
+            portion in the entry's measureId. Only non-Recipe foods fall back
+            to defaultMeasureId. Recipe measures have null grams: their value
+            gives units per batch.
           - servings: number of those portions consumed, when derivable
           - nutrients: the food's nutrient profile scaled to the entry's amount
-            (per-100g for Weight/Atomic measures, per-serving for Recipe
-            measures), labeled with name/unit/category via the nutrient
-            definitions catalog
+            (per batch for Recipe measures, per 100 g otherwise), labeled with
+            name/unit/category via the nutrient definitions catalog
 
         Enrichment is best-effort: if the get_foods call fails or a food is not
         returned, the corresponding entries are left unchanged. The diary dict
@@ -2645,42 +2679,35 @@ class CronometerClient:
             measures = {
                 m.get("id"): m for m in food.get("measures", []) if isinstance(m, dict)
             }
-            measure = measures.get(entry.get("measureId")) or measures.get(
-                food.get("defaultMeasureId")
-            )
-            grams = entry.get("grams")
+            measure_id = entry.get("measureId")
+            measure = measures.get(measure_id) if measure_id is not None else None
+            if measure is None:
+                # A different Recipe measure can have a different batch divisor.
+                if any(m.get("type") == "Recipe" for m in measures.values()):
+                    continue
+                measure = measures.get(food.get("defaultMeasureId"))
+            is_recipe = measure is not None and measure.get("type") == "Recipe"
+            value = measure.get("value") if measure else None
             if measure:
-                portion_value = measure.get("value")
                 quantity = measure.get("amount", 1)
-                if not (
-                    isinstance(quantity, (int, float))
-                    and math.isfinite(quantity)
-                    and quantity > 0
-                ):
-                    quantity = None
                 entry["serving_size"] = {
                     "measure_id": measure.get("id"),
-                    "quantity": quantity,
+                    "quantity": quantity if _positive_finite(quantity) else None,
                     "unit": measure.get("name"),
-                    "grams": None if measure.get("type") == "Recipe" else portion_value,
+                    "grams": None if is_recipe else value,
                 }
-                if (
-                    isinstance(grams, (int, float))
-                    and isinstance(portion_value, (int, float))
-                    and portion_value
-                ):
-                    entry["servings"] = round(grams / portion_value, 4)
 
-            # Nutrient scaling depends on the measure type:
-            #   - Recipe measures: nutrients are stored per one reference
-            #     serving and the diary "grams" field is a serving count, so
-            #     scale by grams directly.
-            #   - Weight/Atomic measures: nutrients are stored per-100g and
-            #     "grams" is real grams, so scale by grams / 100.
+            grams = entry.get("grams")
             if isinstance(grams, (int, float)):
-                if measure and measure.get("type") == "Recipe":
-                    scale = grams
+                if is_recipe:
+                    # Recipe "grams" counts selected units; value is units per batch.
+                    entry["servings"] = round(grams, 4)
+                    if not _positive_finite(value):
+                        continue
+                    scale = grams / value
                 else:
+                    if _positive_finite(value):
+                        entry["servings"] = round(grams / value, 4)
                     scale = grams / 100.0
                 scaled: list[dict] = []
                 for n in food.get("nutrients", []):
@@ -3400,6 +3427,10 @@ class CronometerClient:
 # ======================================================================
 # Helpers
 # ======================================================================
+
+
+def _positive_finite(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
 def recipe_cooked_grams(food: dict) -> float | None:
