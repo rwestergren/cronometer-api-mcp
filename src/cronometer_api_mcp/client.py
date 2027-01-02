@@ -1978,18 +1978,19 @@ class CronometerClient:
                 "Check get_food_details for available measures."
             )
 
+        kind = measure.get("type")
         value = measure.get("value")
         quantity = measure.get("amount", 1)
         if not _positive_finite(value) or not _positive_finite(quantity):
             raise ValueError(f"Invalid value or quantity for measure_id {measure_id}")
-        if measure.get("type") == "Recipe":
+        if kind == "Recipe":
             if quantity != 1:
                 raise ValueError(
                     "measure_unit_count requires a Recipe measure with quantity 1. "
                     "Check get_food_details for another measure."
                 )
             return measure_unit_count
-        if measure.get("type") not in ("Weight", "Atomic", "Volume"):
+        if kind not in ("Weight", "Atomic", "Volume"):
             raise ValueError(f"Unsupported measure type for measure_id {measure_id}")
         grams = measure_unit_count * value / quantity
         if not _positive_finite(grams):
@@ -2698,36 +2699,39 @@ class CronometerClient:
                 }
 
             grams = entry.get("grams")
-            if isinstance(grams, (int, float)):
-                if is_recipe:
-                    # Recipe "grams" counts selected units; value is units per batch.
-                    entry["servings"] = round(grams, 4)
-                    if not _positive_finite(value):
-                        continue
-                    scale = grams / value
-                else:
-                    if _positive_finite(value):
-                        entry["servings"] = round(grams / value, 4)
-                    scale = grams / 100.0
-                scaled: list[dict] = []
-                for n in food.get("nutrients", []):
-                    if not isinstance(n, dict):
-                        continue
-                    nid = n.get("id")
-                    amount = n.get("amount")
-                    if nid is None or not isinstance(amount, (int, float)):
-                        continue
-                    meta = defs.get(nid, {})
-                    scaled.append(
-                        {
-                            "id": nid,
-                            "name": meta.get("name"),
-                            "amount": round(amount * scale, 4),
-                            "unit": meta.get("unit"),
-                            "category": meta.get("category"),
-                        }
-                    )
-                entry["nutrients"] = scaled
+            if not isinstance(grams, (int, float)):
+                continue
+
+            if is_recipe:
+                # Recipe "grams" counts selected units; value is units per batch.
+                entry["servings"] = round(grams, 4)
+                if not _positive_finite(value):
+                    continue
+                scale = grams / value
+            else:
+                if _positive_finite(value):
+                    entry["servings"] = round(grams / value, 4)
+                scale = grams / 100.0
+
+            scaled: list[dict] = []
+            for n in food.get("nutrients", []):
+                if not isinstance(n, dict):
+                    continue
+                nid = n.get("id")
+                amount = n.get("amount")
+                if nid is None or not isinstance(amount, (int, float)):
+                    continue
+                meta = defs.get(nid, {})
+                scaled.append(
+                    {
+                        "id": nid,
+                        "name": meta.get("name"),
+                        "amount": round(amount * scale, 4),
+                        "unit": meta.get("unit"),
+                        "category": meta.get("category"),
+                    }
+                )
+            entry["nutrients"] = scaled
 
         logger.info("Enriched %d diary foods with names/nutrients", len(food_by_id))
         return diary

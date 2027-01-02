@@ -10,6 +10,18 @@ from test_client import make_cold_client
 from cronometer_api_mcp import server
 
 
+@pytest.fixture
+def serving_client(tmp_path, monkeypatch):
+    def build(food):
+        client, state = make_cold_client(tmp_path, [food, {"prefs": []}, {"id": 7}])
+        monkeypatch.setattr(server, "_client", client)
+        monkeypatch.setattr(client, "get_foods", lambda ids: [food])
+        monkeypatch.setattr(client, "get_nutrient_definitions", dict)
+        return client, state
+
+    return build
+
+
 @pytest.mark.parametrize(
     "kind,unit,value,quantity,count,grams,servings,kcal",
     [
@@ -24,7 +36,7 @@ from cronometer_api_mcp import server
     ],
 )
 def test_log_and_read_measure_units(
-    tmp_path, monkeypatch, kind, unit, value, quantity, count, grams, servings, kcal
+    serving_client, kind, unit, value, quantity, count, grams, servings, kcal
 ):
     measure = {"id": 2, "type": kind, "name": unit, "value": value, "amount": quantity}
     food = {
@@ -33,10 +45,7 @@ def test_log_and_read_measure_units(
         "measures": [{"id": 1, "type": kind, "value": 1}, measure],
         "nutrients": [{"id": 208, "amount": 136 if kind == "Recipe" else 68}],
     }
-    client, state = make_cold_client(tmp_path, [food, {"prefs": []}, {"id": 7}])
-    monkeypatch.setattr(server, "_client", client)
-    monkeypatch.setattr(client, "get_foods", lambda ids: [food])
-    monkeypatch.setattr(client, "get_nutrient_definitions", dict)
+    client, state = serving_client(food)
 
     result = json.loads(server.add_food_entry(100, 2, measure_unit_count=count))
     assert result["status"] == "success"
@@ -62,11 +71,9 @@ def test_explicit_grams_skip_measure_lookup(tmp_path, monkeypatch):
     assert write["serving"]["grams"] == 50
 
 
-def test_measure_unit_count_through_mcp(tmp_path, monkeypatch):
+def test_measure_unit_count_through_mcp(serving_client):
     measure = {"id": 2, "type": "Weight", "value": 50, "amount": 1}
-    food = {"id": 100, "measures": [measure]}
-    client, state = make_cold_client(tmp_path, [food, {"prefs": []}, {"id": 7}])
-    monkeypatch.setattr(server, "_client", client)
+    _, state = serving_client({"id": 100, "measures": [measure]})
     ids = {"food_id": 100, "measure_id": 2}
 
     async def check():
@@ -81,7 +88,9 @@ def test_measure_unit_count_through_mcp(tmp_path, monkeypatch):
             for args in ({}, {"grams": 50, "measure_unit_count": 1}):
                 result = await mcp.call_tool("add_food_entry", {**ids, **args})
                 assert not result.is_error
-                assert json.loads(result.content[0].text)["status"] == "error"
+                error = json.loads(result.content[0].text)
+                assert error["status"] == "error"
+                assert "exactly one of grams or measure_unit_count" in error["message"]
             assert not state["payloads"]
 
             result = await mcp.call_tool(
@@ -95,11 +104,9 @@ def test_measure_unit_count_through_mcp(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("quantity", [0.5, 2])
-def test_recipe_count_requires_quantity_one(tmp_path, monkeypatch, quantity):
+def test_recipe_count_requires_quantity_one(serving_client, quantity):
     measure = {"id": 2, "type": "Recipe", "value": 4, "amount": quantity}
-    food = {"id": 100, "measures": [measure]}
-    client, state = make_cold_client(tmp_path, [food, {"prefs": []}, {"id": 7}])
-    monkeypatch.setattr(server, "_client", client)
+    _, state = serving_client({"id": 100, "measures": [measure]})
 
     result = json.loads(server.add_food_entry(100, 2, measure_unit_count=3))
     assert result["status"] == "error"
@@ -111,21 +118,11 @@ def test_recipe_count_requires_quantity_one(tmp_path, monkeypatch, quantity):
     assert state["payloads"][-1]["serving"]["grams"] == 1.25
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
-        {},
-        {"grams": 50, "measure_unit_count": 1},
-        {"measure_unit_count": 0},
-        {"measure_unit_count": -1},
-        {"measure_unit_count": float("nan")},
-        {"measure_unit_count": float("inf")},
-    ],
-)
-def test_invalid_amount_does_not_log(tmp_path, monkeypatch, args):
+@pytest.mark.parametrize("count", [0, -1, float("nan"), float("inf")])
+def test_invalid_count_does_not_log(tmp_path, monkeypatch, count):
     client, state = make_cold_client(tmp_path, [])
     monkeypatch.setattr(server, "_client", client)
-    result = json.loads(server.add_food_entry(100, 2, **args))
+    result = json.loads(server.add_food_entry(100, 2, measure_unit_count=count))
     assert result["status"] == "error"
     assert "measure_unit_count" in result["message"]
     assert not state["payloads"]
@@ -135,20 +132,17 @@ def test_invalid_amount_does_not_log(tmp_path, monkeypatch, args):
     "override",
     [{"id": 3}, {"value": 0}, {"amount": None}, {"type": "unknown"}],
 )
-def test_invalid_measure_does_not_log(tmp_path, monkeypatch, override):
+def test_invalid_measure_does_not_log(serving_client, override):
     measure = {"id": 2, "type": "Weight", "value": 50, "amount": 1} | override
     food = {"id": 100, "defaultMeasureId": measure["id"], "measures": [measure]}
-    client, state = make_cold_client(tmp_path, [food])
-    monkeypatch.setattr(server, "_client", client)
+    _, state = serving_client(food)
     result = json.loads(server.add_food_entry(100, 2, measure_unit_count=1))
     assert result["status"] == "error"
     assert state["post"] == 1
 
 
 @pytest.mark.parametrize("measure_id", [999, None])
-def test_recipe_does_not_use_default_for_unresolved_measure(
-    tmp_path, monkeypatch, measure_id
-):
+def test_recipe_does_not_use_default_for_unresolved_measure(serving_client, measure_id):
     food = {
         "id": 100,
         "name": "Soup",
@@ -156,9 +150,7 @@ def test_recipe_does_not_use_default_for_unresolved_measure(
         "measures": [{"id": 1, "name": "Serving", "type": "Recipe", "value": 4}],
         "nutrients": [{"id": 208, "amount": 136}],
     }
-    client, _ = make_cold_client(tmp_path, [])
-    monkeypatch.setattr(client, "get_foods", lambda ids: [food])
-    monkeypatch.setattr(client, "get_nutrient_definitions", dict)
+    client, _ = serving_client(food)
     entry = {"type": "Serving", "foodId": 100, "measureId": measure_id, "grams": 50}
     client.enrich_diary_servings({"diary": [entry]})
     assert entry["name"] == "Soup"
@@ -179,15 +171,13 @@ def test_recipe_does_not_use_default_for_unresolved_measure(
         {"id": 2, "value": float("inf")},
     ],
 )
-def test_invalid_recipe_divisor_skips_nutrients(tmp_path, monkeypatch, measure):
+def test_invalid_recipe_divisor_skips_nutrients(serving_client, measure):
     food = {
         "id": 100,
         "measures": [{"type": "Recipe", **measure}],
         "nutrients": [{"id": 208, "amount": 136}],
     }
-    client, _ = make_cold_client(tmp_path, [])
-    monkeypatch.setattr(client, "get_foods", lambda ids: [food])
-    monkeypatch.setattr(client, "get_nutrient_definitions", dict)
+    client, _ = serving_client(food)
     entry = {"type": "Serving", "foodId": 100, "measureId": 2, "grams": 1}
     client.enrich_diary_servings({"diary": [entry]})
     assert "nutrients" not in entry
